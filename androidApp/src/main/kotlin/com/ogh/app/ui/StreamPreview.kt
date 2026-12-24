@@ -60,12 +60,21 @@ fun StreamPreview(
             message = "The pause image is live while the stream stays connected.",
             modifier = modifier,
         )
-        !videoSettings.source.usesCamera && streamState != StreamState.STREAMING -> PreviewMessage(
-            title = "Screen selected",
-            message = "Android will ask what to share when you tap Go Live.",
+        videoSettings.source.usesCameraPip && !hasCameraPermission -> PreviewMessage(
+            title = "Screen + Cam",
+            message = "Tap Both to allow camera access for corner facecam.",
             modifier = modifier,
         )
-        videoSettings.source.usesCamera && !hasCameraPermission -> PreviewMessage(
+        videoSettings.source.usesScreen && streamState != StreamState.STREAMING -> PreviewMessage(
+            title = if (videoSettings.source.usesCameraPip) "Screen + Cam selected" else "Screen selected",
+            message = if (videoSettings.source.usesCameraPip) {
+                "Screen with corner front camera starts when you tap Go Live. Use notification for 1-tap Cam ON/OFF."
+            } else {
+                "Android will ask what to share when you tap Go Live."
+            },
+            modifier = modifier,
+        )
+        videoSettings.source.isCameraOnly && !hasCameraPermission -> PreviewMessage(
             title = "Camera preview",
             message = "Tap Camera to allow camera access.",
             modifier = modifier,

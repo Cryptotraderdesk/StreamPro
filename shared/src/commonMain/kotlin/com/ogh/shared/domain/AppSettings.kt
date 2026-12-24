@@ -37,12 +37,22 @@ data class VideoSettings(
 /** Video inputs supported without introducing a second encoding pipeline. */
 enum class VideoSource(val displayName: String) {
     SCREEN("Screen"),
+    SCREEN_WITH_CAMERA("Screen + Cam"),
     BACK_CAMERA("Back camera"),
     FRONT_CAMERA("Front camera"),
     ;
 
     val usesCamera: Boolean
         get() = this != SCREEN
+
+    val usesScreen: Boolean
+        get() = this == SCREEN || this == SCREEN_WITH_CAMERA
+
+    val isCameraOnly: Boolean
+        get() = this == BACK_CAMERA || this == FRONT_CAMERA
+
+    val usesCameraPip: Boolean
+        get() = this == SCREEN_WITH_CAMERA
 }
 
 /**

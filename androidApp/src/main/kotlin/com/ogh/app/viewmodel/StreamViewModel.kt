@@ -311,6 +311,18 @@ class StreamViewModel(
         log(Subsystems.CAPTURE, LogLevel.INFO, "Capture permissions granted; preparing stream")
 
         service.connectionCallback = this
+        service.onExternalStateChanged = { source, paused ->
+            if (_streamState.value in setOf(StreamState.STREAMING, StreamState.PAUSED)) {
+                _videoSettings.value = _videoSettings.value.copy(source = source)
+                _streamState.value = if (paused) StreamState.PAUSED else StreamState.STREAMING
+                _statusMessage.value = if (paused) {
+                    "Video hidden — audio remains live"
+                } else {
+                    "Live"
+                }
+                persistSettings()
+            }
+        }
 
         val targets = enabledStreamTargets()
         val endpoints = targets.map(PlannedEndpoint::endpoint)

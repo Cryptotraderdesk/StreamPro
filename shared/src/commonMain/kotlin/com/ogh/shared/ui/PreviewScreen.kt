@@ -106,6 +106,7 @@ fun PreviewScreen(
     state: PreviewUiState,
     previewContent: @Composable (Modifier) -> Unit,
     onSelectScreen: () -> Unit,
+    onSelectScreenWithCamera: () -> Unit = {},
     onSelectCamera: () -> Unit,
     onToggleMicrophone: () -> Unit,
     onToggleSystemAudio: () -> Unit,
@@ -119,8 +120,8 @@ fun PreviewScreen(
     val isStreaming = state.streamState == StreamState.STREAMING
     val isPaused = state.streamState == StreamState.PAUSED
     val isActive = state.streamState.locksConfiguration
-    val isCamera = state.videoSettings.source.usesCamera
-    val cameraCount = state.availableVideoSources.count(VideoSource::usesCamera)
+    val isCamera = state.videoSettings.source.isCameraOnly
+    val cameraCount = state.availableVideoSources.count(VideoSource::isCameraOnly)
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useSingleControlRow = maxWidth > maxHeight
@@ -136,6 +137,7 @@ fun PreviewScreen(
                     isSourceSwitching = state.isSourceSwitching,
                     useSingleRow = useSingleControlRow,
                     onSelectScreen = onSelectScreen,
+                    onSelectScreenWithCamera = onSelectScreenWithCamera,
                     onSelectCamera = onSelectCamera,
                     onToggleMicrophone = onToggleMicrophone,
                     onToggleSystemAudio = onToggleSystemAudio,
@@ -202,7 +204,11 @@ fun PreviewScreen(
 
                 if (!isStreaming && !isPaused && !isPreparing) {
                     Text(
-                        text = if (isCamera) "Camera preview" else "Screen capture",
+                        text = when {
+                            state.videoSettings.source.usesCameraPip -> "Screen + Camera PiP"
+                            isCamera -> "Camera preview"
+                            else -> "Screen capture"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White,
                         modifier = Modifier
@@ -227,6 +233,7 @@ private fun PreviewControls(
     isSourceSwitching: Boolean,
     useSingleRow: Boolean,
     onSelectScreen: () -> Unit,
+    onSelectScreenWithCamera: () -> Unit,
     onSelectCamera: () -> Unit,
     onToggleMicrophone: () -> Unit,
     onToggleSystemAudio: () -> Unit,
@@ -246,14 +253,17 @@ private fun PreviewControls(
     // A session that ends on its own must not leave a stale confirmation behind.
     LaunchedEffect(isLive) { if (!isLive) confirmStop = false }
 
-    val inputControls: @Composable RowScope.() -> Unit = {
+    val videoControls: @Composable RowScope.() -> Unit = {
         SourceControls(
             selectedSource = selectedSource,
             cameraCount = cameraCount,
             enabled = canChangeSource,
             onSelectScreen = onSelectScreen,
+            onSelectScreenWithCamera = onSelectScreenWithCamera,
             onSelectCamera = onSelectCamera,
         )
+    }
+    val audioControls: @Composable RowScope.() -> Unit = {
         SelectionButton(
             label = "Mic",
             icon = OghIcon.MICROPHONE,
@@ -261,7 +271,7 @@ private fun PreviewControls(
             selected = audioSettings.enableMicrophone,
             enabled = !isPreparing,
             onClick = onToggleMicrophone,
-            modifier = Modifier.weight(0.7f),
+            modifier = Modifier.weight(1f),
         )
         SelectionButton(
             label = "System Audio",
@@ -270,7 +280,7 @@ private fun PreviewControls(
             selected = audioSettings.enableSystemAudio,
             enabled = !isPreparing,
             onClick = onToggleSystemAudio,
-            modifier = Modifier.weight(1.3f),
+            modifier = Modifier.weight(1.2f),
         )
     }
     val actionControls: @Composable RowScope.() -> Unit = {
@@ -304,11 +314,13 @@ private fun PreviewControls(
             }
             if (useSingleRow) {
                 ControlRow {
-                    inputControls()
+                    videoControls()
+                    audioControls()
                     actionControls()
                 }
             } else {
-                ControlRow(content = inputControls)
+                ControlRow(content = videoControls)
+                ControlRow(content = audioControls)
                 ControlRow(content = actionControls)
             }
         }
@@ -409,9 +421,10 @@ private fun RowScope.SourceControls(
     cameraCount: Int,
     enabled: Boolean,
     onSelectScreen: () -> Unit,
+    onSelectScreenWithCamera: () -> Unit,
     onSelectCamera: () -> Unit,
 ) {
-    val canFlip = selectedSource.usesCamera && cameraCount > 1
+    val canFlip = selectedSource.isCameraOnly && cameraCount > 1
     SelectionButton(
         label = "Screen",
         icon = OghIcon.SCREEN,
@@ -421,12 +434,20 @@ private fun RowScope.SourceControls(
         modifier = Modifier.weight(1f),
     )
     SelectionButton(
+        label = "Both",
+        icon = OghIcon.CAMERA,
+        selected = selectedSource == VideoSource.SCREEN_WITH_CAMERA,
+        enabled = enabled && cameraCount > 0,
+        onClick = onSelectScreenWithCamera,
+        modifier = Modifier.weight(1f),
+    )
+    SelectionButton(
         label = if (canFlip) "Flip Camera" else "Camera",
         icon = if (canFlip) OghIcon.FLIP_CAMERA else OghIcon.CAMERA,
-        selected = selectedSource.usesCamera,
+        selected = selectedSource.isCameraOnly,
         enabled = enabled && cameraCount > 0,
         onClick = onSelectCamera,
-        modifier = Modifier.weight(1.3f),
+        modifier = Modifier.weight(1.2f),
     )
 }
 

@@ -1,11 +1,14 @@
 package com.ogh.app
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.media.projection.MediaProjection
@@ -20,6 +23,7 @@ import android.view.Surface
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.sources.audio.InternalAudioSource
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
@@ -66,6 +70,10 @@ class ScreenCaptureService : Service() {
         private const val EXTRA_USES_MEDIA_PROJECTION = "uses_media_projection"
         private const val EXTRA_USES_CAMERA = "uses_camera"
         private const val EXTRA_USES_MICROPHONE = "uses_microphone"
+        private const val ACTION_TOGGLE_PIP_CAMERA = "com.ogh.app.action.TOGGLE_PIP_CAMERA"
+        private const val ACTION_TOGGLE_PAUSE_VIDEO = "com.ogh.app.action.TOGGLE_PAUSE_VIDEO"
+        private const val REQUEST_CODE_TOGGLE_PIP = 2001
+        private const val REQUEST_CODE_TOGGLE_PAUSE = 2002
 
         /** Singleton reference — allows the Activity/ViewModel to communicate with the service. */
         @Volatile
@@ -92,6 +100,7 @@ class ScreenCaptureService : Service() {
     private val projectionCallbackHandler = Handler(Looper.getMainLooper())
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var screenSource: ReusableScreenSource? = null
+    private var cameraPipOverlay: CameraPipOverlay? = null
     private val mediaProjectionManager: MediaProjectionManager by lazy {
         applicationContext.getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     }
@@ -100,6 +109,10 @@ class ScreenCaptureService : Service() {
     /** External callback to forward connection events to the UI layer. */
     @Volatile
     var connectionCallback: ConnectChecker? = null
+
+    /** Notifies ViewModel when notification buttons toggle PiP camera or pause state. */
+    @Volatile
+    var onExternalStateChanged: ((source: VideoSource, paused: Boolean) -> Unit)? = null
 
     private val statusRouter = DestinationStatusRouter()
 
@@ -165,6 +178,16 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_TOGGLE_PIP_CAMERA -> {
+                handleNotificationTogglePip()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PAUSE_VIDEO -> {
+                handleNotificationTogglePause()
+                return START_NOT_STICKY
+            }
+        }
         Log.i(TAG, "Service started")
         startForegroundNotification(
             usesMediaProjection = intent?.getBooleanExtra(EXTRA_USES_MEDIA_PROJECTION, false) == true,
@@ -191,6 +214,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun releasePipeline() {
+        stopCameraPip()
         stopStream()
         if (::multiStream.isInitialized && multiStream.isOnPreview) {
             runCatching { multiStream.stopPreview() }
@@ -253,7 +277,7 @@ class ScreenCaptureService : Service() {
             return true
         }
 
-        if (!settings.source.usesCamera) return false
+        if (!settings.source.isCameraOnly) return false
 
         val requiredCount = outputCount.coerceAtLeast(1)
         val requested = settings.previewConfiguration()
@@ -293,7 +317,7 @@ class ScreenCaptureService : Service() {
     private fun attachPreview(surface: Surface, width: Int, height: Int) {
         multiStream.getGlInterface().apply {
             setAspectRatioMode(
-                if (selectedVideoSource.usesCamera) AspectRatioMode.Fill else AspectRatioMode.Adjust,
+                if (selectedVideoSource.isCameraOnly) AspectRatioMode.Fill else AspectRatioMode.Adjust,
             )
             setPreviewIsPortrait(isPortraitSurface(width, height))
         }
@@ -365,7 +389,7 @@ class ScreenCaptureService : Service() {
             preparedPreview == videoSettings.previewConfiguration()
         applySettings(videoSettings, audioSettings)
         applyCameraOrientation()
-        val needsProjection = selectedVideoSource == VideoSource.SCREEN ||
+        val needsProjection = selectedVideoSource.usesScreen ||
             (systemAudioEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
         if (needsProjection && (resultCode == null || data == null)) {
             Log.e(TAG, "MediaProjection permission is required for the selected sources")
@@ -377,6 +401,7 @@ class ScreenCaptureService : Service() {
             usesCamera = selectedVideoSource.usesCamera,
             usesMicrophone = micEnabled,
         )
+        stopCameraPip()
         if (multiStream.isStreaming) stopStream()
         closeScreenSource()
         clearMediaProjection()
@@ -415,7 +440,7 @@ class ScreenCaptureService : Service() {
         projection: MediaProjection?,
     ): EncoderVideoSource =
         when (source) {
-            VideoSource.SCREEN -> reusableScreenSource(
+            VideoSource.SCREEN, VideoSource.SCREEN_WITH_CAMERA -> reusableScreenSource(
                 requireNotNull(projection) { "Screen capture permission is missing" },
             )
             VideoSource.BACK_CAMERA -> Camera2Source(applicationContext)
@@ -435,7 +460,7 @@ class ScreenCaptureService : Service() {
         if (mediaProjection !== projection) return
 
         val sessionRequiresProjection =
-            selectedVideoSource == VideoSource.SCREEN ||
+            selectedVideoSource.usesScreen ||
                 systemAudioEnabled
 
         mediaProjection = null
@@ -557,6 +582,7 @@ class ScreenCaptureService : Service() {
         if (!multiStream.isStreaming || videoPaused) return false
         var filterApplied = false
         return runCatching {
+            stopCameraPip()
             val (canvasWidth, canvasHeight) = encodedVideoDimensions()
             val bitmap = PauseSlateFactory(applicationContext).create(
                 pauseImageUri?.let(Uri::parse),
@@ -588,6 +614,7 @@ class ScreenCaptureService : Service() {
         return runCatching {
             multiStream.getGlInterface().clearFilters()
             applyCameraOrientation()
+            if (selectedVideoSource.usesCameraPip) startCameraPip()
             multiStream.requestKeyframe()
             videoPaused = false
             updateNotification("Streaming in progress…")
@@ -615,6 +642,8 @@ class ScreenCaptureService : Service() {
                 multiStream.startStream(MultiType.RTMP, index, endpoint)
                 startedIndices.add(index)
             }
+            if (selectedVideoSource.usesCameraPip && !videoPaused) startCameraPip()
+            updateNotification("Streaming in progress…")
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to start streams, rolling back", error)
@@ -628,6 +657,7 @@ class ScreenCaptureService : Service() {
     /** Stops the active RTMP stream. */
     @Synchronized
     fun stopStream() {
+        stopCameraPip()
         if (::multiStream.isInitialized && multiStream.isStreaming) {
             Log.i(TAG, "Stopping stream")
             stopAllOutputs(
@@ -742,42 +772,73 @@ class ScreenCaptureService : Service() {
         val previousProjection = mediaProjection
         var createdProjection: MediaProjection? = null
         return runCatching {
-            if (source == VideoSource.SCREEN && mediaProjection == null) {
-                require(resultCode != null && data != null) {
-                    "Screen capture permission is required"
+            // Fast path: toggle corner PiP camera on/off without resetting MediaProjection.
+            if (previousSource.usesScreen && source.usesScreen && mediaProjection != null) {
+                if (source.usesCameraPip) {
+                    startForegroundNotification(
+                        usesMediaProjection = true,
+                        usesCamera = true,
+                        usesMicrophone = micEnabled,
+                    )
+                    selectedVideoSource = source
+                    if (!videoPaused) {
+                        check(startCameraPip()) { "Failed to start PiP camera" }
+                    }
+                } else {
+                    stopCameraPip()
+                    selectedVideoSource = source
+                    startForegroundNotification(
+                        usesMediaProjection = true,
+                        usesCamera = false,
+                        usesMicrophone = micEnabled,
+                    )
                 }
-                startForegroundNotification(
-                    usesMediaProjection = true,
-                    usesCamera = previousSource.usesCamera,
-                    usesMicrophone = micEnabled,
+                multiStream.requestKeyframe()
+                updateNotification(
+                    if (videoPaused) "Video hidden — source selected" else "Streaming in progress…",
                 )
-                createdProjection = mediaProjectionManager.getMediaProjection(resultCode, data)
-                    ?: error("Failed to obtain screen capture")
-                installMediaProjection(createdProjection)
-            }
-            if (source.usesCamera) {
+            } else {
+                if (source.usesScreen && mediaProjection == null) {
+                    require(resultCode != null && data != null) {
+                        "Screen capture permission is required"
+                    }
+                    startForegroundNotification(
+                        usesMediaProjection = true,
+                        usesCamera = previousSource.usesCamera,
+                        usesMicrophone = micEnabled,
+                    )
+                    createdProjection = mediaProjectionManager.getMediaProjection(resultCode, data)
+                        ?: error("Failed to obtain screen capture")
+                    installMediaProjection(createdProjection)
+                }
+                if (source.usesCamera) {
+                    startForegroundNotification(
+                        usesMediaProjection = mediaProjection != null,
+                        usesCamera = true,
+                        usesMicrophone = micEnabled,
+                    )
+                }
+
+                stopCameraPip()
+                selectedVideoSource = source
+                multiStream.changeVideoSource(createVideoSource(source, mediaProjection))
+                if (source.usesCameraPip && !videoPaused) {
+                    check(startCameraPip()) { "Failed to start PiP camera" }
+                }
+                multiStream.requestKeyframe()
+                applyCameraOrientation()
+                multiStream.getGlInterface().setAspectRatioMode(
+                    if (source.isCameraOnly) AspectRatioMode.Fill else AspectRatioMode.Adjust,
+                )
                 startForegroundNotification(
                     usesMediaProjection = mediaProjection != null,
-                    usesCamera = true,
+                    usesCamera = source.usesCamera,
                     usesMicrophone = micEnabled,
                 )
+                updateNotification(
+                    if (videoPaused) "Video hidden — source selected" else "Streaming in progress…",
+                )
             }
-
-            selectedVideoSource = source
-            multiStream.changeVideoSource(createVideoSource(source, mediaProjection))
-            multiStream.requestKeyframe()
-            applyCameraOrientation()
-            multiStream.getGlInterface().setAspectRatioMode(
-                if (source.usesCamera) AspectRatioMode.Fill else AspectRatioMode.Adjust,
-            )
-            startForegroundNotification(
-                usesMediaProjection = mediaProjection != null,
-                usesCamera = source.usesCamera,
-                usesMicrophone = micEnabled,
-            )
-            updateNotification(
-                if (videoPaused) "Video hidden — source selected" else "Streaming in progress…",
-            )
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to switch video source", error)
@@ -787,9 +848,11 @@ class ScreenCaptureService : Service() {
                 clearMediaProjection()
             }
             runCatching {
+                stopCameraPip()
                 multiStream.changeVideoSource(
                     createVideoSource(previousSource, previousProjection),
                 )
+                if (previousSource.usesCameraPip && !videoPaused) startCameraPip()
                 multiStream.requestKeyframe()
             }.onFailure { rollbackError ->
                 Log.e(TAG, "Failed to restore the previous video source", rollbackError)
@@ -807,6 +870,7 @@ class ScreenCaptureService : Service() {
     /** Ends a session and releases projection/audio data while keeping a bound preview host usable. */
     @Synchronized
     fun finishSession() {
+        stopCameraPip()
         stopStream()
         if (multiStream.isOnPreview) runCatching { multiStream.stopPreview() }
         multiStream.release()
@@ -817,6 +881,7 @@ class ScreenCaptureService : Service() {
         preparedPreview = null
         sessionPrepared = false
         connectionCallback = null
+        onExternalStateChanged = null
         statusRouter.clear()
         destinationCount = 1
         initializeStream(destinationCount)
@@ -861,7 +926,7 @@ class ScreenCaptureService : Service() {
 
     private fun prepareVideoEncoder(): Boolean = try {
         multiStream.getGlInterface().setAspectRatioMode(
-            if (selectedVideoSource.usesCamera) {
+            if (selectedVideoSource.isCameraOnly) {
                 AspectRatioMode.Fill
             } else {
                 AspectRatioMode.Adjust
@@ -888,14 +953,18 @@ class ScreenCaptureService : Service() {
 
     @Synchronized
     private fun onPhysicalOrientationChanged(orientation: PhysicalOrientation) {
-        if (!::multiStream.isInitialized || !selectedVideoSource.usesCamera) return
-        applyCameraOrientation(orientation)
+        if (!::multiStream.isInitialized) return
+        if (selectedVideoSource.isCameraOnly) {
+            applyCameraOrientation(orientation)
+        } else if (selectedVideoSource.usesCameraPip) {
+            cameraPipOverlay?.updateOrientation()
+        }
     }
 
     private fun applyCameraOrientation(
         orientation: PhysicalOrientation = physicalOrientationTracker.current,
     ) {
-        if (!selectedVideoSource.usesCamera || !::multiStream.isInitialized) return
+        if (!selectedVideoSource.isCameraOnly || !::multiStream.isInitialized) return
 
         multiStream.getGlInterface().apply {
             // Keeps the encoded camera image upright.
@@ -928,13 +997,107 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun buildNotification(text: String) = NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun startCameraPip(): Boolean {
+        stopCameraPip()
+        if (!::multiStream.isInitialized) return false
+        val (width, height) = encodedVideoDimensions()
+        val overlay = CameraPipOverlay(
+            context = applicationContext,
+            glInterface = multiStream.getGlInterface(),
+            streamWidth = width,
+            streamHeight = height,
+        )
+        return if (overlay.start()) {
+            cameraPipOverlay = overlay
+            true
+        } else {
+            false
+        }
+    }
+
+    private fun stopCameraPip() {
+        cameraPipOverlay?.stop()
+        cameraPipOverlay = null
+    }
+
+    @Synchronized
+    private fun handleNotificationTogglePip() {
+        if (!::multiStream.isInitialized || !multiStream.isStreaming) return
+        if (!selectedVideoSource.usesScreen) return
+
+        val target = if (selectedVideoSource == VideoSource.SCREEN_WITH_CAMERA) {
+            VideoSource.SCREEN
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                Log.w(TAG, "Ignoring notification Cam ON: CAMERA permission not granted")
+                return
+            }
+            VideoSource.SCREEN_WITH_CAMERA
+        }
+        if (switchVideoSource(target)) {
+            val currentSource = selectedVideoSource
+            val isPausedNow = videoPaused
+            projectionCallbackHandler.post {
+                onExternalStateChanged?.invoke(currentSource, isPausedNow)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun handleNotificationTogglePause() {
+        if (!::multiStream.isInitialized || !multiStream.isStreaming) return
+        val changed = if (videoPaused) resumeVideo() else pauseVideo()
+        if (changed) {
+            val currentSource = selectedVideoSource
+            val isPausedNow = videoPaused
+            projectionCallbackHandler.post {
+                onExternalStateChanged?.invoke(currentSource, isPausedNow)
+            }
+        }
+    }
+
+    private fun serviceActionIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, ScreenCaptureService::class.java).setAction(action)
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun buildNotification(text: String): android.app.Notification {
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Ogh")
             .setContentText(text)
             .setSmallIcon(R.mipmap.ic_notification)
             .setSilent(true)
             .setOngoing(true)
-            .build()
+
+        if (::multiStream.isInitialized && multiStream.isStreaming) {
+            if (selectedVideoSource.usesScreen) {
+                val camLabel = if (selectedVideoSource == VideoSource.SCREEN_WITH_CAMERA) {
+                    "Cam OFF"
+                } else {
+                    "Cam ON"
+                }
+                builder.addAction(
+                    0,
+                    camLabel,
+                    serviceActionIntent(ACTION_TOGGLE_PIP_CAMERA, REQUEST_CODE_TOGGLE_PIP),
+                )
+            }
+            val pauseLabel = if (videoPaused) "Show Video" else "Hide Video"
+            builder.addAction(
+                0,
+                pauseLabel,
+                serviceActionIntent(ACTION_TOGGLE_PAUSE_VIDEO, REQUEST_CODE_TOGGLE_PAUSE),
+            )
+        }
+        return builder.build()
+    }
 
     @SuppressLint("InlinedApi") // ServiceCompat ignores service-type bits before Android 10.
     private fun startForegroundNotification(

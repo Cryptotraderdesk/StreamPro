@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
     private var previewServiceBound = false
     private var previewServiceReady by mutableStateOf(false)
     private var pendingCameraSource: VideoSource? = null
+    private var pendingLiveScreenSource: VideoSource = VideoSource.SCREEN
     private var pendingLiveScreenSwitch = false
     private var pendingLiveAudioSettings: AudioSettings? = null
 
@@ -160,8 +161,10 @@ class MainActivity : ComponentActivity() {
                 }
 
                 isLiveSwitch -> {
+                    val targetScreen = pendingLiveScreenSource
+                    pendingLiveScreenSource = VideoSource.SCREEN
                     viewModel.switchLiveVideoSource(
-                        VideoSource.SCREEN,
+                        targetScreen,
                         result.resultCode,
                         result.data,
                     )
@@ -470,6 +473,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                 },
                                 onSelectScreen = { onVideoSourceRequested(VideoSource.SCREEN) },
+                                onSelectScreenWithCamera = { onVideoSourceRequested(VideoSource.SCREEN_WITH_CAMERA) },
                                 onSelectCamera = ::onCameraControlRequested,
                                 onToggleMicrophone = ::onMicrophoneToggleRequested,
                                 onToggleSystemAudio = ::onSystemAudioToggleRequested,
@@ -770,9 +774,10 @@ class MainActivity : ComponentActivity() {
                 com.ogh.shared.domain.StreamState.PAUSED,
             )
         ) {
-            if (source == VideoSource.SCREEN &&
+            if (source.usesScreen &&
                 ScreenCaptureService.instance?.hasMediaProjection() != true
             ) {
+                pendingLiveScreenSource = source
                 pendingLiveScreenSwitch = true
                 screenCaptureLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
             } else {
@@ -782,7 +787,7 @@ class MainActivity : ComponentActivity() {
         }
 
         viewModel.updateVideoSettings(viewModel.videoSettings.value.copy(source = source))
-        if (source == VideoSource.SCREEN) ScreenCaptureService.instance?.clearPreview()
+        if (source.usesScreen) ScreenCaptureService.instance?.clearPreview()
     }
 
     /** Initiates OAuth flow for a streaming provider. */
@@ -998,12 +1003,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun hasCamera(source: VideoSource): Boolean {
+        val manager = getSystemService(CAMERA_SERVICE) as CameraManager
         val expectedFacing = when (source) {
             VideoSource.SCREEN -> return true
+            VideoSource.SCREEN_WITH_CAMERA -> {
+                return runCatching {
+                    manager.cameraIdList.any { cameraId ->
+                        val facing = manager.getCameraCharacteristics(cameraId)
+                            .get(CameraCharacteristics.LENS_FACING)
+                        facing == CameraCharacteristics.LENS_FACING_FRONT ||
+                            facing == CameraCharacteristics.LENS_FACING_BACK
+                    }
+                }.getOrDefault(false)
+            }
             VideoSource.BACK_CAMERA -> CameraCharacteristics.LENS_FACING_BACK
             VideoSource.FRONT_CAMERA -> CameraCharacteristics.LENS_FACING_FRONT
         }
-        val manager = getSystemService(CAMERA_SERVICE) as CameraManager
         return runCatching {
             manager.cameraIdList.any { cameraId ->
                 manager.getCameraCharacteristics(cameraId)
@@ -1151,7 +1166,7 @@ internal fun requiresMediaProjection(
     videoSettings: VideoSettings,
     audioSettings: AudioSettings,
     sdkInt: Int,
-): Boolean = videoSettings.source == com.ogh.shared.domain.VideoSource.SCREEN ||
+): Boolean = videoSettings.source.usesScreen ||
     (audioSettings.enableSystemAudio && sdkInt >= Build.VERSION_CODES.Q)
 
 /** Maps Android camera capabilities to the facing-based inputs RootEncoder opens safely. */
@@ -1166,7 +1181,7 @@ internal fun nextCameraSource(
     current: VideoSource,
     availableSources: List<VideoSource>,
 ): VideoSource? {
-    val cameras = availableSources.filter(VideoSource::usesCamera)
+    val cameras = availableSources.filter(VideoSource::isCameraOnly)
     if (cameras.isEmpty()) return null
     val currentIndex = cameras.indexOf(current)
     return if (currentIndex < 0) cameras.first() else cameras[(currentIndex + 1) % cameras.size]
