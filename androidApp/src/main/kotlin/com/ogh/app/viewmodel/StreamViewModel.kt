@@ -178,6 +178,26 @@ class StreamViewModel(
         persistSettings()
     }
 
+    fun cycleBothLayout() {
+        val current = _videoSettings.value
+        val next = current.bothLayout.next()
+        val updated = current.copy(bothLayout = next)
+        _videoSettings.value = updated
+        persistSettings()
+        ScreenCaptureService.instance?.updateBothLayout(next, updated.bothSplitRatio)
+    }
+
+    fun cycleBothSplitRatio() {
+        val current = _videoSettings.value
+        val presets = listOf(0.56f, 0.50f, 0.65f, 0.42f)
+        val idx = presets.indexOfFirst { kotlin.math.abs(it - current.bothSplitRatio) < 0.03f }
+        val nextRatio = presets[(idx + 1) % presets.size]
+        val updated = current.copy(bothSplitRatio = nextRatio)
+        _videoSettings.value = updated
+        persistSettings()
+        ScreenCaptureService.instance?.updateBothLayout(updated.bothLayout, nextRatio)
+    }
+
     fun updateAudioSettings(settings: AudioSettings) {
         if (_streamState.value.locksConfiguration) return
         _audioSettings.value = settings
@@ -483,9 +503,14 @@ class StreamViewModel(
         }
     }
 
+    /** Callback fired whenever streaming stops (app Stop button, floating pill, or notification). */
+    @Volatile
+    var onStreamStopped: (() -> Unit)? = null
+
     /** Stops the active stream. */
     fun stopStreaming() {
         stopRequested = true
+        onStreamStopped?.invoke()
         ScreenCaptureService.instance?.finishSession()
         _streamState.value = StreamState.STOPPED
         _statusMessage.value = "Stream stopped"

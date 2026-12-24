@@ -37,6 +37,8 @@ data class VideoSettings(
     val pipTop: Float = 0.12f,
     val pipSizeIndex: Int = 1,
     val pipCircle: Boolean = true,
+    val bothLayout: BothLayout = BothLayout.SPLIT,
+    val bothSplitRatio: Float = 0.56f,
 )
 
 /** Video inputs supported without introducing a second encoding pipeline. */
@@ -47,6 +49,19 @@ enum class StreamAspect(val label: String) {
 
     val isPortrait: Boolean
         get() = this == PORTRAIT_9_16
+}
+
+enum class BothLayout(val label: String) {
+    SPLIT("Split"),
+    SBS("SBS"),
+    PIP("PiP"),
+    ;
+
+    fun next(): BothLayout = when (this) {
+        SPLIT -> SBS
+        SBS -> PIP
+        PIP -> SPLIT
+    }
 }
 
 enum class VideoSource(val displayName: String) {

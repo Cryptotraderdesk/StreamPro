@@ -22,6 +22,7 @@ import android.util.Size
 import android.view.Display
 import android.view.Surface
 import androidx.core.content.ContextCompat
+import com.ogh.shared.domain.BothLayout
 import com.pedro.encoder.input.gl.render.filters.BaseFilterRender
 import com.pedro.encoder.utils.gl.GlUtil
 import com.pedro.library.view.GlInterface
@@ -31,9 +32,102 @@ import java.nio.FloatBuffer
 import kotlin.math.abs
 
 /**
- * Custom OpenGL PiP filter that composites a Camera2 SurfaceTexture directly onto the
- * screen stream using SurfaceTexture.getTransformMatrix() so orientation, aspect ratio,
- * and rounded borders render accurately across Android devices.
+ * Lightweight GPU filter for Screen-only mode that trims the top Android status bar
+ * (clock/network/battery) edge-to-edge without adding any black borders.
+ */
+internal class ScreenCleanCropFilterRender(
+    private val topCropFraction: Float = 0.044f,
+) : BaseFilterRender() {
+
+    companion object {
+        private const val VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec4 aTextureCoord;
+            varying vec2 vTextureCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTextureCoord = aTextureCoord.xy;
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D uSampler;
+            uniform float uTopCrop;
+            varying vec2 vTextureCoord;
+            void main() {
+                float yFromTop = 1.0 - vTextureCoord.y;
+                float mappedYFromTop = clamp(uTopCrop + yFromTop * (1.0 - uTopCrop), 0.0, 1.0);
+                gl_FragColor = texture2D(uSampler, vec2(vTextureCoord.x, 1.0 - mappedYFromTop));
+            }
+        """
+
+        private val QUAD_DATA = floatArrayOf(
+            -1f, -1f, 0f, 0f, 0f,
+             1f, -1f, 0f, 1f, 0f,
+            -1f,  1f, 0f, 0f, 1f,
+             1f,  1f, 0f, 1f, 1f,
+        )
+    }
+
+    private val quadBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(QUAD_DATA.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(QUAD_DATA)
+            position(0)
+        }
+
+    private var program = -1
+    private var aPositionHandle = -1
+    private var aTextureHandle = -1
+    private var uSamplerHandle = -1
+    private var uTopCropHandle = -1
+
+    override fun initGlFilter(context: Context?) {
+        program = GlUtil.createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        aPositionHandle = GLES20.glGetAttribLocation(program, "aPosition")
+        aTextureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
+        uSamplerHandle = GLES20.glGetUniformLocation(program, "uSampler")
+        uTopCropHandle = GLES20.glGetUniformLocation(program, "uTopCrop")
+    }
+
+    override fun drawFilter() {
+        GLES20.glUseProgram(program)
+
+        quadBuffer.position(0)
+        GLES20.glVertexAttribPointer(aPositionHandle, 3, GLES20.GL_FLOAT, false, 20, quadBuffer)
+        GLES20.glEnableVertexAttribArray(aPositionHandle)
+
+        quadBuffer.position(3)
+        GLES20.glVertexAttribPointer(aTextureHandle, 2, GLES20.GL_FLOAT, false, 20, quadBuffer)
+        GLES20.glEnableVertexAttribArray(aTextureHandle)
+
+        GLES20.glUniform1i(uSamplerHandle, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, previousTexId)
+
+        GLES20.glUniform1f(uTopCropHandle, topCropFraction.coerceIn(0f, 0.12f))
+    }
+
+    override fun disableResources() {
+        GLES20.glDisableVertexAttribArray(aPositionHandle)
+        GLES20.glDisableVertexAttribArray(aTextureHandle)
+    }
+
+    override fun release() {
+        if (program != -1) {
+            GLES20.glDeleteProgram(program)
+            program = -1
+        }
+    }
+}
+
+/**
+ * Custom OpenGL ES GPU composer that merges Screen capture + Camera2 directly inside
+ * RootEncoder's video pipeline, so Single-App capture always includes the camera with
+ * zero black borders across Top-Bottom Split, Side-by-Side (SBS), and PiP layouts.
  */
 internal class CameraPipFilterRender(
     private val onSurfaceReady: (SurfaceTexture, Surface) -> Unit,
@@ -57,17 +151,84 @@ internal class CameraPipFilterRender(
             uniform sampler2D uSampler;
             uniform samplerExternalOES uCamTex;
             uniform mat4 uCamMatrix;
+            uniform int uLayoutMode;
+            uniform float uSplitRatio;
+            uniform float uTopCrop;
             uniform vec4 uPipRect;
             uniform vec2 uPipPixelSize;
             uniform vec2 uCropScale;
             uniform int uCamRotation;
+            uniform int uCamReady;
 
             varying vec2 vTextureCoord;
 
+            vec4 sampleCamera(float u, float vFromTop) {
+                vec2 localUv = vec2(u, 1.0 - vFromTop);
+                localUv = (localUv - 0.5) * uCropScale + 0.5;
+
+                vec2 rotUv;
+                if (uCamRotation == 90) {
+                    rotUv = vec2(1.0 - localUv.y, localUv.x);
+                } else if (uCamRotation == 180) {
+                    rotUv = vec2(1.0 - localUv.x, 1.0 - localUv.y);
+                } else if (uCamRotation == 270) {
+                    rotUv = vec2(localUv.y, 1.0 - localUv.x);
+                } else {
+                    rotUv = localUv;
+                }
+
+                vec2 camUv = (uCamMatrix * vec4(rotUv, 0.0, 1.0)).xy;
+                return texture2D(uCamTex, camUv);
+            }
+
+            vec4 sampleScreenCropped(float sx, float syFromTop) {
+                float mappedYFromTop = clamp(uTopCrop + syFromTop * (1.0 - uTopCrop), 0.0, 1.0);
+                return texture2D(uSampler, vec2(clamp(sx, 0.0, 1.0), 1.0 - mappedYFromTop));
+            }
+
             void main() {
-                vec4 bg = texture2D(uSampler, vTextureCoord);
                 float x = vTextureCoord.x;
                 float yFromTop = 1.0 - vTextureCoord.y;
+
+                if (uLayoutMode == 0) {
+                    // Top-Bottom Split (full-width edge-to-edge, zero border, 1:1 unstretched chart)
+                    if (yFromTop < uSplitRatio) {
+                        float srcYFromTop = clamp(uTopCrop + yFromTop, 0.0, 1.0);
+                        gl_FragColor = texture2D(uSampler, vec2(x, 1.0 - srcYFromTop));
+                    } else {
+                        if (uCamReady == 0) {
+                            gl_FragColor = vec4(0.05, 0.05, 0.07, 1.0);
+                            return;
+                        }
+                        float camV = (yFromTop - uSplitRatio) / max(1.0 - uSplitRatio, 0.01);
+                        gl_FragColor = sampleCamera(x, camV);
+                    }
+                    return;
+                }
+
+                if (uLayoutMode == 1) {
+                    // Side-by-Side (SBS): Left = Screen, Right = Camera (full-height edge-to-edge)
+                    if (x < uSplitRatio) {
+                        float paneU = x / max(uSplitRatio, 0.01);
+                        float srcX = 0.5 + (paneU - 0.5) * uSplitRatio;
+                        gl_FragColor = sampleScreenCropped(srcX, yFromTop);
+                    } else {
+                        if (uCamReady == 0) {
+                            gl_FragColor = vec4(0.05, 0.05, 0.07, 1.0);
+                            return;
+                        }
+                        float camU = (x - uSplitRatio) / max(1.0 - uSplitRatio, 0.01);
+                        gl_FragColor = sampleCamera(camU, yFromTop);
+                    }
+                    return;
+                }
+
+                // PiP Overlay mode (full-screen screen + rounded corner camera)
+                vec4 bg = sampleScreenCropped(x, yFromTop);
+                if (uCamReady == 0) {
+                    gl_FragColor = bg;
+                    return;
+                }
 
                 float u = (x - uPipRect.x) / uPipRect.z;
                 float vFromTop = (yFromTop - uPipRect.y) / uPipRect.w;
@@ -87,23 +248,7 @@ internal class CameraPipFilterRender(
                     return;
                 }
 
-                vec2 localUv = vec2(u, 1.0 - vFromTop);
-                localUv = (localUv - 0.5) * uCropScale + 0.5;
-
-                vec2 rotUv;
-                if (uCamRotation == 90) {
-                    rotUv = vec2(1.0 - localUv.y, localUv.x);
-                } else if (uCamRotation == 180) {
-                    rotUv = vec2(1.0 - localUv.x, 1.0 - localUv.y);
-                } else if (uCamRotation == 270) {
-                    rotUv = vec2(localUv.y, 1.0 - localUv.x);
-                } else {
-                    rotUv = localUv;
-                }
-
-                vec2 camUv = (uCamMatrix * vec4(rotUv, 0.0, 1.0)).xy;
-                vec4 camColor = texture2D(uCamTex, camUv);
-
+                vec4 camColor = sampleCamera(u, vFromTop);
                 if (dist > -2.5) {
                     gl_FragColor = mix(camColor, vec4(1.0, 1.0, 1.0, 1.0), 0.7);
                 } else {
@@ -138,22 +283,38 @@ internal class CameraPipFilterRender(
     private var uSamplerHandle = -1
     private var uCamTexHandle = -1
     private var uCamMatrixHandle = -1
+    private var uLayoutModeHandle = -1
+    private var uSplitRatioHandle = -1
+    private var uTopCropHandle = -1
     private var uPipRectHandle = -1
     private var uPipPixelSizeHandle = -1
     private var uCropScaleHandle = -1
     private var uCamRotationHandle = -1
+    private var uCamReadyHandle = -1
 
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
 
     @Volatile private var frameReady = false
+    @Volatile private var layoutMode = 0 // 0 = SPLIT, 1 = SBS, 2 = PIP
+    @Volatile private var splitRatio = 0.56f
+    @Volatile private var topCrop = 0.044f
     @Volatile private var pipLeft = 0.69f
     @Volatile private var pipTop = 0.74f
     @Volatile private var pipWidth = 0.28f
     @Volatile private var pipHeight = 0.22f
     @Volatile private var camRotationDegrees = 270
-    @Volatile private var camPreviewWidth = 640
-    @Volatile private var camPreviewHeight = 480
+    @Volatile private var camPreviewWidth = 1280
+    @Volatile private var camPreviewHeight = 720
+
+    fun updateLayout(layout: BothLayout, ratio: Float) {
+        layoutMode = when (layout) {
+            BothLayout.SPLIT -> 0
+            BothLayout.SBS -> 1
+            BothLayout.PIP -> 2
+        }
+        splitRatio = ratio.coerceIn(0.32f, 0.72f)
+    }
 
     fun updateRect(left: Float, top: Float, width: Float, height: Float) {
         pipWidth = width.coerceIn(0.12f, 0.75f)
@@ -175,10 +336,14 @@ internal class CameraPipFilterRender(
         uSamplerHandle = GLES20.glGetUniformLocation(program, "uSampler")
         uCamTexHandle = GLES20.glGetUniformLocation(program, "uCamTex")
         uCamMatrixHandle = GLES20.glGetUniformLocation(program, "uCamMatrix")
+        uLayoutModeHandle = GLES20.glGetUniformLocation(program, "uLayoutMode")
+        uSplitRatioHandle = GLES20.glGetUniformLocation(program, "uSplitRatio")
+        uTopCropHandle = GLES20.glGetUniformLocation(program, "uTopCrop")
         uPipRectHandle = GLES20.glGetUniformLocation(program, "uPipRect")
         uPipPixelSizeHandle = GLES20.glGetUniformLocation(program, "uPipPixelSize")
         uCropScaleHandle = GLES20.glGetUniformLocation(program, "uCropScale")
         uCamRotationHandle = GLES20.glGetUniformLocation(program, "uCamRotation")
+        uCamReadyHandle = GLES20.glGetUniformLocation(program, "uCamReady")
 
         GlUtil.createExternalTextures(1, camTexId, 0)
         val st = SurfaceTexture(camTexId[0]).apply {
@@ -222,21 +387,34 @@ internal class CameraPipFilterRender(
 
         GLES20.glUniformMatrix4fv(uCamMatrixHandle, 1, false, camMatrix, 0)
 
-        if (!frameReady) {
-            GLES20.glUniform4f(uPipRectHandle, 2f, 2f, 0.1f, 0.1f)
-            GLES20.glUniform2f(uPipPixelSizeHandle, 100f, 100f)
-            GLES20.glUniform2f(uCropScaleHandle, 1f, 1f)
-            GLES20.glUniform1i(uCamRotationHandle, 0)
-            return
-        }
+        val currentLayout = layoutMode
+        val currentSplit = splitRatio
+        GLES20.glUniform1i(uLayoutModeHandle, currentLayout)
+        GLES20.glUniform1f(uSplitRatioHandle, currentSplit)
+        GLES20.glUniform1f(uTopCropHandle, topCrop)
+        GLES20.glUniform1i(uCamReadyHandle, if (frameReady) 1 else 0)
 
         val halAlreadyRotated = abs(camMatrix[1]) > 0.5f || abs(camMatrix[4]) > 0.5f
         val effectiveRotation = if (halAlreadyRotated) 0 else camRotationDegrees
 
         val canvasW = getWidth().coerceAtLeast(1).toFloat()
         val canvasH = getHeight().coerceAtLeast(1).toFloat()
-        val boxW = (pipWidth * canvasW).coerceAtLeast(1f)
-        val boxH = (pipHeight * canvasH).coerceAtLeast(1f)
+        val boxW: Float
+        val boxH: Float
+        when (currentLayout) {
+            0 -> {
+                boxW = canvasW
+                boxH = ((1f - currentSplit) * canvasH).coerceAtLeast(1f)
+            }
+            1 -> {
+                boxW = ((1f - currentSplit) * canvasW).coerceAtLeast(1f)
+                boxH = canvasH
+            }
+            else -> {
+                boxW = (pipWidth * canvasW).coerceAtLeast(1f)
+                boxH = (pipHeight * canvasH).coerceAtLeast(1f)
+            }
+        }
 
         val rotated90 = effectiveRotation == 90 || effectiveRotation == 270
         val camW = (if (rotated90) camPreviewHeight else camPreviewWidth).toFloat()
@@ -283,19 +461,22 @@ internal class CameraPipFilterRender(
 }
 
 /**
- * Lightweight Camera2 Picture-in-Picture overlay drawn onto RootEncoder's OpenGL pipeline
- * via [CameraPipFilterRender], so Screen + Front Camera run inside a single video encoder.
+ * GPU-composited Camera2 overlay drawn directly onto RootEncoder's OpenGL pipeline
+ * via [CameraPipFilterRender], ensuring Screen + Camera render together inside
+ * Single-App AND Entire-Screen capture with zero black borders.
  */
 internal class CameraPipOverlay(
     private val context: Context,
     private val glInterface: GlInterface,
     private val streamWidth: Int,
     private val streamHeight: Int,
+    private val initialLayout: BothLayout = BothLayout.SPLIT,
+    private val initialSplitRatio: Float = 0.56f,
 ) {
     companion object {
         private const val TAG = "CameraPipOverlay"
-        private const val TARGET_WIDTH = 640
-        private const val TARGET_HEIGHT = 480
+        private const val TARGET_WIDTH = 1280
+        private const val TARGET_HEIGHT = 720
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -340,6 +521,7 @@ internal class CameraPipOverlay(
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
                 openCamera(cameraId, targetSurface)
             }.apply {
+                updateLayout(initialLayout, initialSplitRatio)
                 applyLayout(this)
             }
 
@@ -351,6 +533,11 @@ internal class CameraPipOverlay(
             stop()
             false
         }
+    }
+
+    fun updateLayout(layout: BothLayout, splitRatio: Float) {
+        if (released) return
+        pipFilter?.updateLayout(layout, splitRatio)
     }
 
     fun updateRect(left: Float, top: Float, width: Float, height: Float) {
@@ -419,12 +606,12 @@ internal class CameraPipOverlay(
     private fun choosePreviewSize(characteristics: CameraCharacteristics): Size {
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val sizes = map?.getOutputSizes(SurfaceTexture::class.java)
-            ?.filter { it.width >= 320 && it.height >= 240 }
+            ?.filter { it.width >= 640 && it.height >= 480 }
             .orEmpty()
-        if (sizes.isEmpty()) return Size(TARGET_WIDTH, TARGET_HEIGHT)
+        if (sizes.isEmpty()) return Size(640, 480)
         return sizes.minByOrNull { size ->
             abs(size.width - TARGET_WIDTH) + abs(size.height - TARGET_HEIGHT)
-        } ?: Size(TARGET_WIDTH, TARGET_HEIGHT)
+        } ?: Size(640, 480)
     }
 
     @SuppressLint("MissingPermission")

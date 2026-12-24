@@ -106,6 +106,9 @@ class ScreenCaptureService : Service() {
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var screenSource: ReusableScreenSource? = null
     private var cameraPipOverlay: CameraPipOverlay? = null
+    private var screenCropFilter: ScreenCleanCropFilterRender? = null
+    private var bothLayout: com.ogh.shared.domain.BothLayout = com.ogh.shared.domain.BothLayout.SPLIT
+    private var bothSplitRatio: Float = 0.56f
     private var floatingFacecam: FloatingFacecamOverlay? = null
     private var liveTimerOverlay: LiveTimerOverlay? = null
     private var streamStartEpochMs: Long = 0L
@@ -345,7 +348,7 @@ class ScreenCaptureService : Service() {
     private fun attachPreview(surface: Surface, width: Int, height: Int) {
         multiStream.getGlInterface().apply {
             setAspectRatioMode(
-                if (selectedVideoSource.isCameraOnly) AspectRatioMode.Fill else AspectRatioMode.Adjust,
+                AspectRatioMode.Fill,
             )
             setPreviewIsPortrait(isPortraitSurface(width, height))
         }
@@ -383,6 +386,9 @@ class ScreenCaptureService : Service() {
         pipTop = videoSettings.pipTop
         pipSizeIndex = videoSettings.pipSizeIndex
         pipCircle = videoSettings.pipCircle
+        bothLayout = videoSettings.bothLayout
+        bothSplitRatio = videoSettings.bothSplitRatio
+        cameraPipOverlay?.updateLayout(bothLayout, bothSplitRatio)
         pauseImageUri = videoSettings.pauseImageUri
     }
 
@@ -648,7 +654,11 @@ class ScreenCaptureService : Service() {
         return runCatching {
             multiStream.getGlInterface().clearFilters()
             applyCameraOrientation()
-            if (selectedVideoSource.usesCameraPip) startCameraPip()
+            if (selectedVideoSource.usesCameraPip) {
+                startCameraPip()
+            } else if (selectedVideoSource == VideoSource.SCREEN) {
+                startScreenCleanCrop()
+            }
             multiStream.requestKeyframe()
             videoPaused = false
             updateNotification("Streaming in progress…")
@@ -678,7 +688,11 @@ class ScreenCaptureService : Service() {
             }
             streamStartEpochMs = System.currentTimeMillis()
             startLiveTimerOverlay()
-            if (selectedVideoSource.usesCameraPip && !videoPaused) startCameraPip()
+            if (selectedVideoSource.usesCameraPip && !videoPaused) {
+                startCameraPip()
+            } else if (selectedVideoSource == VideoSource.SCREEN && !videoPaused) {
+                startScreenCleanCrop()
+            }
             updateNotification("Streaming in progress…")
             true
         }.getOrElse { error ->
@@ -967,13 +981,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun prepareVideoEncoder(): Boolean = try {
-        multiStream.getGlInterface().setAspectRatioMode(
-            if (selectedVideoSource.isCameraOnly) {
-                AspectRatioMode.Fill
-            } else {
-                AspectRatioMode.Adjust
-            },
-        )
+        multiStream.getGlInterface().setAspectRatioMode(AspectRatioMode.Fill)
     
         val rotation = if (selectedAspect.isPortrait) 90 else 0
         val prepared = multiStream.prepareVideo(
@@ -1046,65 +1054,43 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    @Synchronized
+    fun updateBothLayout(layout: com.ogh.shared.domain.BothLayout, splitRatio: Float) {
+        bothLayout = layout
+        bothSplitRatio = splitRatio.coerceIn(0.32f, 0.72f)
+        cameraPipOverlay?.updateLayout(bothLayout, bothSplitRatio)
+    }
+
+    private fun startScreenCleanCrop() {
+        stopScreenCleanCrop()
+        if (!::multiStream.isInitialized) return
+        val filter = ScreenCleanCropFilterRender()
+        screenCropFilter = filter
+        runCatching { multiStream.getGlInterface().addFilter(filter) }
+    }
+
+    private fun stopScreenCleanCrop() {
+        val filter = screenCropFilter ?: return
+        screenCropFilter = null
+        if (::multiStream.isInitialized) {
+            runCatching { multiStream.getGlInterface().removeFilter(filter) }
+        }
+    }
+
     private fun startCameraPip(): Boolean {
         stopCameraPip()
         if (!::multiStream.isInitialized) return false
 
-        // Primary mode: YouTube Live-style floating facecam over charts (no double face).
-        if (Settings.canDrawOverlays(this)) {
-            val floating = FloatingFacecamOverlay(
-                context = applicationContext,
-                initialLeft = pipLeft,
-                initialTop = pipTop,
-                initialSizeIndex = pipSizeIndex,
-                initialCircle = pipCircle,
-                onPrefsChanged = { left, top, sizeIndex, isCircle ->
-                    pipLeft = left
-                    pipTop = top
-                    pipSizeIndex = sizeIndex
-                    pipCircle = isCircle
-                    projectionCallbackHandler.post {
-                        onExternalPipPrefsChanged?.invoke(left, top, sizeIndex, isCircle)
-                    }
-                },
-                onTogglePause = {
-                    handleNotificationTogglePause()
-                },
-                onMinimizedChanged = { minimized ->
-                    projectionCallbackHandler.post {
-                        if (::multiStream.isInitialized && multiStream.isStreaming) {
-                            updateNotification(
-                                when {
-                                    videoPaused -> "Video hidden — stream remains live"
-                                    minimized -> "Facecam minimized to side"
-                                    else -> "Streaming in progress…"
-                                },
-                            )
-                        }
-                    }
-                },
-            )
-            if (floating.start()) {
-                floatingFacecam = floating
-                return true
-            }
-        } else {
-            projectionCallbackHandler.post {
-                Toast.makeText(
-                    applicationContext,
-                    "Allow 'Display over other apps' in Settings to see live floating facecam",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
-
-        // Fallback if overlay permission is not granted yet.
+        // Always compose Camera2 directly inside RootEncoder's OpenGL ES pipeline so
+        // Single-App AND Entire-Screen capture both include the camera cleanly with zero borders.
         val (width, height) = encodedVideoDimensions()
         val overlay = CameraPipOverlay(
             context = applicationContext,
             glInterface = multiStream.getGlInterface(),
             streamWidth = width,
             streamHeight = height,
+            initialLayout = bothLayout,
+            initialSplitRatio = bothSplitRatio,
         )
         return if (overlay.start()) {
             cameraPipOverlay = overlay
@@ -1141,6 +1127,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun stopCameraPip() {
+        stopScreenCleanCrop()
         floatingFacecam?.stop()
         floatingFacecam = null
         cameraPipOverlay?.stop()

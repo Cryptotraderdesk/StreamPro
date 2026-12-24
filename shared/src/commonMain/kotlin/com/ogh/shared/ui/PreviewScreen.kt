@@ -38,7 +38,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -95,7 +94,7 @@ data class PreviewUiState(
     val destinationStatuses: Map<String, DestinationConnectionStatus> = emptyMap(),
 )
 
-private val ControlHeight = 56.dp
+private val ControlHeight = 44.dp
 
 /**
  * The root preview screen. Configuration lives on Settings; this screen keeps
@@ -116,6 +115,8 @@ fun PreviewScreen(
     onStopStream: () -> Unit,
     onPauseVideo: () -> Unit,
     onResumeVideo: () -> Unit,
+    onCycleBothLayout: () -> Unit = {},
+    onCycleSplitRatio: () -> Unit = {},
     onOpenDestinations: () -> Unit,
 ) {
     val isPreparing = state.streamState == StreamState.PREPARING
@@ -125,119 +126,151 @@ fun PreviewScreen(
     val isCamera = state.videoSettings.source.isCameraOnly
     val cameraCount = state.availableVideoSources.count(VideoSource::isCameraOnly)
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
         val useSingleControlRow = maxWidth > maxHeight
-        Scaffold(
-            containerColor = Color.Black,
-            bottomBar = {
-                PreviewControls(
-                    selectedSource = state.videoSettings.source,
-                    audioSettings = state.audioSettings,
-                    destinations = state.destinations,
-                    cameraCount = cameraCount,
-                    streamState = state.streamState,
-                    isSourceSwitching = state.isSourceSwitching,
-                    useSingleRow = useSingleControlRow,
-                    onSelectScreen = onSelectScreen,
-                    onSelectScreenWithCamera = onSelectScreenWithCamera,
-                    onSelectCamera = onSelectCamera,
-                    onToggleMicrophone = onToggleMicrophone,
-                    onToggleSystemAudio = onToggleSystemAudio,
-                    onStartStream = onStartStream,
-                    onStopStream = onStopStream,
-                    onPauseVideo = onPauseVideo,
-                    onResumeVideo = onResumeVideo,
-                    onOpenDestinations = onOpenDestinations,
-                )
-            },
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-            ) {
-                previewContent(Modifier.fillMaxSize())
+        // Full-screen edge-to-edge camera/screen preview behind floating transparent controls.
+        previewContent(Modifier.fillMaxSize())
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent),
-                            ),
-                        )
-                        .statusBarsPadding()
-                        .padding(horizontal = OghSpacing.Large, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(OghSpacing.Medium),
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.60f), Color.Transparent),
+                    ),
+                )
+                .statusBarsPadding()
+                .padding(horizontal = OghSpacing.Medium, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(OghSpacing.Small),
+        ) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 34.dp)) {
+                Row(
+                    modifier = Modifier.align(Alignment.CenterStart),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.fillMaxWidth().heightIn(min = 38.dp)) {
+                    Text(
+                        text = state.videoSettings.aspect.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        modifier = Modifier
+                            .background(
+                                if (!isActive && !isPreparing) {
+                                    OghColors.Violet.copy(alpha = 0.72f)
+                                } else {
+                                    Color.Black.copy(alpha = 0.45f)
+                                },
+                                MaterialTheme.shapes.large,
+                            )
+                            .clickable(enabled = !isActive && !isPreparing, onClick = onToggleAspect)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                    if (state.videoSettings.source.usesCameraPip) {
                         Text(
-                            text = state.videoSettings.aspect.label,
-                            style = MaterialTheme.typography.labelLarge,
+                            text = state.videoSettings.bothLayout.label,
+                            style = MaterialTheme.typography.labelMedium,
                             color = Color.White,
                             modifier = Modifier
-                                .align(Alignment.CenterStart)
                                 .background(
-                                    if (!isActive && !isPreparing) {
-                                        OghColors.Violet.copy(alpha = 0.85f)
-                                    } else {
-                                        Color.Black.copy(alpha = 0.55f)
-                                    },
+                                    Color.Black.copy(alpha = 0.50f),
                                     MaterialTheme.shapes.large,
                                 )
-                                .clickable(enabled = !isActive && !isPreparing, onClick = onToggleAspect)
-                                .padding(horizontal = OghSpacing.Medium, vertical = OghSpacing.Small),
+                                .clickable(enabled = !isPreparing, onClick = onCycleBothLayout)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
                         )
-                        OghMark(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .align(Alignment.Center),
-                        )
-                        if (isActive) {
-                            LiveBadge(
-                                streamState = state.streamState,
-                                modifier = Modifier.align(Alignment.CenterEnd),
+                        if (state.videoSettings.bothLayout.label != "PiP") {
+                            val pct = (state.videoSettings.bothSplitRatio * 100).toInt()
+                            Text(
+                                text = "$pct/${100 - pct}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.92f),
+                                modifier = Modifier
+                                    .background(
+                                        Color.Black.copy(alpha = 0.42f),
+                                        MaterialTheme.shapes.large,
+                                    )
+                                    .clickable(enabled = !isPreparing, onClick = onCycleSplitRatio)
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
                             )
                         }
                     }
-                    if (state.streamState != StreamState.IDLE) {
-                        val summary = summarizeSessionDestinations(
-                            state.destinations,
-                            state.destinationStatuses,
-                        )
-                        val text = sessionStatusText(
-                            statusMessage = state.statusMessage,
-                            isSourceSwitching = state.isSourceSwitching,
-                            isLive = isStreaming || isPaused,
-                            summary = summary,
-                        )
-                        SessionStatus(
-                            statusMessage = text.message,
-                            destinationLine = text.destinationLine,
-                            elapsedTime = if (isActive) state.stats.formattedTime else null,
-                            bitrate = if (isActive) state.stats.formattedBitrate else null,
-                            problems = summary.problems,
-                        )
-                    }
                 }
-
-                if (!isStreaming && !isPaused && !isPreparing) {
+                OghMark(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .align(Alignment.Center),
+                )
+                if (isActive) {
+                    LiveBadge(
+                        streamState = state.streamState,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    )
+                } else if (!isPreparing) {
                     Text(
                         text = when {
-                            state.videoSettings.source.usesCameraPip -> "Screen + Camera PiP"
+                            state.videoSettings.source.usesCameraPip -> "Both • ${state.videoSettings.bothLayout.label}"
                             isCamera -> "Camera preview"
                             else -> "Screen capture"
                         },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.88f),
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = OghSpacing.Medium)
-                            .background(Color.Black.copy(alpha = 0.55f), MaterialTheme.shapes.large)
-                            .padding(horizontal = OghSpacing.Medium, vertical = OghSpacing.Small),
+                            .align(Alignment.CenterEnd)
+                            .background(Color.Black.copy(alpha = 0.36f), MaterialTheme.shapes.large)
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
                     )
                 }
             }
+            if (state.streamState != StreamState.IDLE) {
+                val summary = summarizeSessionDestinations(
+                    state.destinations,
+                    state.destinationStatuses,
+                )
+                val text = sessionStatusText(
+                    statusMessage = state.statusMessage,
+                    isSourceSwitching = state.isSourceSwitching,
+                    isLive = isStreaming || isPaused,
+                    summary = summary,
+                )
+                SessionStatus(
+                    statusMessage = text.message,
+                    destinationLine = text.destinationLine,
+                    elapsedTime = if (isActive) state.stats.formattedTime else null,
+                    bitrate = if (isActive) state.stats.formattedBitrate else null,
+                    problems = summary.problems,
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth(),
+        ) {
+            PreviewControls(
+                selectedSource = state.videoSettings.source,
+                audioSettings = state.audioSettings,
+                destinations = state.destinations,
+                cameraCount = cameraCount,
+                streamState = state.streamState,
+                isSourceSwitching = state.isSourceSwitching,
+                useSingleRow = useSingleControlRow,
+                onSelectScreen = onSelectScreen,
+                onSelectScreenWithCamera = onSelectScreenWithCamera,
+                onSelectCamera = onSelectCamera,
+                onToggleMicrophone = onToggleMicrophone,
+                onToggleSystemAudio = onToggleSystemAudio,
+                onStartStream = onStartStream,
+                onStopStream = onStopStream,
+                onPauseVideo = onPauseVideo,
+                onResumeVideo = onResumeVideo,
+                onOpenDestinations = onOpenDestinations,
+            )
         }
     }
 }
@@ -315,13 +348,21 @@ private fun PreviewControls(
         )
     }
 
-    Surface(color = Color.Black, tonalElevation = 0.dp) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.56f)),
+                ),
+            ),
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = OghSpacing.Large, vertical = OghSpacing.Medium),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             // Where Go Live will publish. Destinations cannot change during a session,
             // and live per-destination state is shown in the status card instead.
@@ -580,23 +621,23 @@ private fun SelectionButton(
             },
         shape = MaterialTheme.shapes.large,
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (selected) OghColors.Violet.copy(alpha = 0.35f) else Color.Transparent,
-            contentColor = if (selected) OghColors.VioletLight else Color.White,
+            containerColor = if (selected) OghColors.Violet.copy(alpha = 0.44f) else Color.Black.copy(alpha = 0.34f),
+            contentColor = if (selected) OghColors.VioletLight else Color.White.copy(alpha = 0.94f),
         ),
         border = BorderStroke(
-            if (selected) 2.dp else 1.dp,
-            if (selected) OghColors.Violet else OghColors.Outline,
+            if (selected) 1.5.dp else 1.dp,
+            if (selected) OghColors.VioletLight else Color.White.copy(alpha = 0.28f),
         ),
-        contentPadding = PaddingValues(horizontal = OghSpacing.ExtraSmall, vertical = 6.dp),
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             OghIconImage(
                 icon = if (!selected && offIcon != null) offIcon else icon,
                 tint = LocalContentColor.current,
-                size = 18.dp,
+                size = 16.dp,
             )
             val labelStyle = MaterialTheme.typography.labelMedium
             // Shrinks (never grows) so labels such as "System Audio" stay whole at large font scales.
@@ -762,9 +803,9 @@ private fun GoLiveButton(
     val clickable = enabled && !isPreparing
     val shape = MaterialTheme.shapes.large
     val background = when {
-        clickable -> Brush.horizontalGradient(OghBrandGradient)
-        isPreparing -> SolidColor(OghColors.VioletDark)
-        else -> SolidColor(OghColors.SurfaceContainerHighest)
+        clickable -> Brush.horizontalGradient(OghBrandGradient.map { it.copy(alpha = 0.84f) })
+        isPreparing -> SolidColor(OghColors.VioletDark.copy(alpha = 0.80f))
+        else -> SolidColor(Color.Black.copy(alpha = 0.45f))
     }
     Button(
         onClick = {

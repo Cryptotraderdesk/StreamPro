@@ -53,7 +53,6 @@ import com.ogh.app.ui.StreamPreview
 import com.ogh.shared.ui.AboutScreen
 import androidx.compose.runtime.remember
 import android.content.Context
-import com.ogh.shared.ui.CreatorWelcomeDialog
 import com.ogh.shared.ui.AboutUiState
 import com.ogh.shared.ui.AccountsScreen
 import com.ogh.shared.ui.PreviewScreen
@@ -131,6 +130,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var oauthManager: OAuthManager
     private val twitchAuthClient = TwitchDeviceAuthClient()
     private val youTubeApiClient = YouTubeApiClient()
+    @Volatile
+    private var activeYouTubeBroadcastId: String? = null
     private val googleTokenRevoker = GoogleTokenRevoker()
     private var pendingOAuthProvider by mutableStateOf<StreamingProvider?>(null)
     private val mediaProjectionManager by lazy {
@@ -410,26 +411,6 @@ class MainActivity : ComponentActivity() {
             }
 
             OghTheme {
-                val welcomePrefs = remember {
-                    this@MainActivity.getSharedPreferences("streampro_prefs", Context.MODE_PRIVATE)
-                }
-                var showCreatorWelcome by remember {
-                    mutableStateOf(!welcomePrefs.getBoolean("creator_welcome_seen", false))
-                }
-                if (showCreatorWelcome) {
-                    CreatorWelcomeDialog(
-                        onOpenYouTube = {
-                            openExternalUrl("https://www.youtube.com/@kamlesshmaurya?sub_confirmation=1")
-                        },
-                        onOpenX = {
-                            openExternalUrl("https://x.com/kamlesshmaurya")
-                        },
-                        onDismiss = {
-                            welcomePrefs.edit().putBoolean("creator_welcome_seen", true).apply()
-                            showCreatorWelcome = false
-                        },
-                    )
-                }
                 val showNavigationBar = !streamState.locksConfiguration && currentScreen in setOf(
                     Screen.PREVIEW,
                     Screen.SETTINGS,
@@ -515,6 +496,8 @@ class MainActivity : ComponentActivity() {
                                 onStopStream = { onStopStreamRequested() },
                                 onPauseVideo = viewModel::pauseVideo,
                                 onResumeVideo = viewModel::resumeVideo,
+                                onCycleBothLayout = viewModel::cycleBothLayout,
+                                onCycleSplitRatio = viewModel::cycleBothSplitRatio,
                                 onOpenDestinations = { navigateToConfiguration(Screen.DESTINATIONS) },
                             )
                             Screen.DESTINATIONS -> DestinationsScreen(
@@ -985,6 +968,8 @@ class MainActivity : ComponentActivity() {
                         accessToken,
                         viewModel.streamMetadata.value,
                     )
+                    activeYouTubeBroadcastId = broadcast.broadcastId
+                    viewModel.onStreamStopped = { endActiveYouTubeBroadcast() }
                     put(DestinationType.YOUTUBE_OAUTH, broadcast.fullEndpoint)
                 }
             }
@@ -1175,8 +1160,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onStopStreamRequested() {
+        endActiveYouTubeBroadcast()
         viewModel.stopStreaming()
         ScreenCaptureService.instance?.stopSelf()
+    }
+
+    private fun endActiveYouTubeBroadcast() {
+        val broadcastId = activeYouTubeBroadcastId ?: return
+        activeYouTubeBroadcastId = null
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            for (attempt in 1..2) {
+                val ok = runCatching {
+                    val accessToken = getValidYouTubeAccessToken()
+                    youTubeApiClient.completeBroadcast(accessToken, broadcastId)
+                }.isSuccess
+                if (ok) break
+                if (attempt == 1) kotlinx.coroutines.delay(1500L)
+            }
+        }
     }
 
     private companion object {

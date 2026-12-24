@@ -59,6 +59,8 @@ internal object SettingsJsonCodec {
             put("pipTop", settings.videoSettings.pipTop.toDouble())
             put("pipSizeIndex", settings.videoSettings.pipSizeIndex)
             put("pipCircle", settings.videoSettings.pipCircle)
+            put("bothLayout", settings.videoSettings.bothLayout.name)
+            put("bothSplitRatio", settings.videoSettings.bothSplitRatio.toDouble())
             put("resolution", settings.videoSettings.resolution.name)
             put("fps", settings.videoSettings.fps)
             put("bitrate", settings.videoSettings.bitrate)
@@ -100,6 +102,9 @@ internal object SettingsJsonCodec {
                     ?: defaults.videoSettings.pipSizeIndex,
                 pipCircle = video?.optBoolean("pipCircle", defaults.videoSettings.pipCircle)
                     ?: defaults.videoSettings.pipCircle,
+                bothLayout = enumValue(video?.optString("bothLayout"), defaults.videoSettings.bothLayout),
+                bothSplitRatio = (video?.optDouble("bothSplitRatio", defaults.videoSettings.bothSplitRatio.toDouble())
+                    ?: defaults.videoSettings.bothSplitRatio.toDouble()).toFloat().coerceIn(0.32f, 0.72f),
                 resolution = enumValue(
                     video?.optString("resolution"),
                     defaults.videoSettings.resolution,

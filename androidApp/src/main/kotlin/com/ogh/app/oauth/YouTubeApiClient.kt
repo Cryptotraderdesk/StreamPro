@@ -111,6 +111,18 @@ class YouTubeApiClient(
         return YouTubeBroadcastResult(
             rtmpUrl = rtmpUrl,
             streamKey = streamKey,
+        ).apply {
+            this.broadcastId = broadcastId
+        }
+    }
+
+    /** Transitions an active YouTube live broadcast to "complete" so it ends immediately. */
+    fun completeBroadcast(accessToken: String, broadcastId: String) {
+        if (broadcastId.isBlank()) return
+        post(
+            "$baseUrl/liveBroadcasts/transition?broadcastStatus=complete&id=$broadcastId&part=id,status",
+            "",
+            accessToken,
         )
     }
 
@@ -223,6 +235,7 @@ data class YouTubeBroadcastResult(
     val rtmpUrl: String,
     val streamKey: String,
 ) {
+    var broadcastId: String = ""
     val fullEndpoint: String
         get() = "$rtmpUrl/$streamKey"
 }
