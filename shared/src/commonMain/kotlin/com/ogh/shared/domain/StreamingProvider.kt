@@ -32,7 +32,7 @@ data class StreamMetadata(
     val title: String = "StreamPro Live",
     val description: String = "",
     val privacyStatus: PrivacyStatus = PrivacyStatus.PRIVATE,
-    val latencyMode: LatencyMode = LatencyMode.NORMAL,
+    val latencyMode: LatencyMode = LatencyMode.ULTRA_LOW,
 )
 
 /**

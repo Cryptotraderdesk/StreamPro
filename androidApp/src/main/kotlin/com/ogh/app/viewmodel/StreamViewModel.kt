@@ -198,6 +198,29 @@ class StreamViewModel(
         ScreenCaptureService.instance?.updateBothLayout(updated.bothLayout, nextRatio)
     }
 
+    fun updateCaptureArea(
+        aspect: com.ogh.shared.domain.StreamAspect,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+        customized: Boolean,
+    ) {
+        val current = _videoSettings.value
+        val nextAspect = if (_streamState.value.locksConfiguration) current.aspect else aspect
+        val updated = current.copy(
+            aspect = nextAspect,
+            areaLeft = left,
+            areaTop = top,
+            areaWidth = width,
+            areaHeight = height,
+            areaCustomized = customized,
+        )
+        _videoSettings.value = updated
+        persistSettings()
+        ScreenCaptureService.instance?.updateCaptureArea(left, top, width, height, customized)
+    }
+
     fun updateAudioSettings(settings: AudioSettings) {
         if (_streamState.value.locksConfiguration) return
         _audioSettings.value = settings
@@ -349,6 +372,13 @@ class StreamViewModel(
                 pipTop = top,
                 pipSizeIndex = sizeIndex,
                 pipCircle = isCircle,
+            )
+            persistSettings()
+        }
+        service.onExternalBothLayoutChanged = { layout, ratio ->
+            _videoSettings.value = _videoSettings.value.copy(
+                bothLayout = layout,
+                bothSplitRatio = ratio,
             )
             persistSettings()
         }

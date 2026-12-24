@@ -44,6 +44,6 @@ class AppSettingsTest {
         val metadata = AppSettings().streamMetadata
         assertEquals("StreamPro Live", metadata.title)
         assertEquals(PrivacyStatus.PRIVATE, metadata.privacyStatus)
-        assertEquals(LatencyMode.NORMAL, metadata.latencyMode)
+        assertEquals(LatencyMode.ULTRA_LOW, metadata.latencyMode)
     }
 }

@@ -132,6 +132,7 @@ class MainActivity : ComponentActivity() {
     private val youTubeApiClient = YouTubeApiClient()
     @Volatile
     private var activeYouTubeBroadcastId: String? = null
+    private var areaSelectorOverlay: AreaSelectorOverlay? = null
     private val googleTokenRevoker = GoogleTokenRevoker()
     private var pendingOAuthProvider by mutableStateOf<StreamingProvider?>(null)
     private val mediaProjectionManager by lazy {
@@ -488,7 +489,9 @@ class MainActivity : ComponentActivity() {
                                     } else {
                                         StreamAspect.PORTRAIT_9_16
                                     }
-                                    viewModel.updateVideoSettings(current.copy(aspect = next))
+                                    viewModel.updateVideoSettings(
+                                        current.copy(aspect = next, areaCustomized = false),
+                                    )
                                 },
                                 onToggleMicrophone = ::onMicrophoneToggleRequested,
                                 onToggleSystemAudio = ::onSystemAudioToggleRequested,
@@ -498,6 +501,7 @@ class MainActivity : ComponentActivity() {
                                 onResumeVideo = viewModel::resumeVideo,
                                 onCycleBothLayout = viewModel::cycleBothLayout,
                                 onCycleSplitRatio = viewModel::cycleBothSplitRatio,
+                                onSetArea = ::openAreaSelector,
                                 onOpenDestinations = { navigateToConfiguration(Screen.DESTINATIONS) },
                             )
                             Screen.DESTINATIONS -> DestinationsScreen(
@@ -1186,6 +1190,56 @@ class MainActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun openAreaSelector() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Allow 'Display over other apps' to set capture area over any app",
+                Toast.LENGTH_LONG,
+            ).show()
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            }
+            return
+        }
+        areaSelectorOverlay?.dismiss()
+        val current = viewModel.videoSettings.value
+        val overlay = AreaSelectorOverlay(
+            context = applicationContext,
+            initialAspect = current.aspect,
+            initialLeft = current.areaLeft,
+            initialTop = current.areaTop,
+            initialWidth = current.areaWidth,
+            initialHeight = current.areaHeight,
+            initialCustomized = current.areaCustomized,
+            onRequestBackgroundApp = {
+                runOnUiThread { moveTaskToBack(true) }
+            },
+            onSaved = { aspect, left, top, width, height, customized ->
+                areaSelectorOverlay = null
+                runOnUiThread {
+                    viewModel.updateCaptureArea(aspect, left, top, width, height, customized)
+                    Toast.makeText(
+                        this,
+                        "${aspect.label} capture area saved",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+            onCancelled = {
+                areaSelectorOverlay = null
+            },
+        )
+        if (overlay.show()) {
+            areaSelectorOverlay = overlay
         }
     }
 

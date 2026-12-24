@@ -117,6 +117,7 @@ fun PreviewScreen(
     onResumeVideo: () -> Unit,
     onCycleBothLayout: () -> Unit = {},
     onCycleSplitRatio: () -> Unit = {},
+    onSetArea: () -> Unit = {},
     onOpenDestinations: () -> Unit,
 ) {
     val isPreparing = state.streamState == StreamState.PREPARING
@@ -170,6 +171,24 @@ fun PreviewScreen(
                             .clickable(enabled = !isActive && !isPreparing, onClick = onToggleAspect)
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                     )
+                    if (state.videoSettings.source.usesScreen) {
+                        Text(
+                            text = if (state.videoSettings.areaCustomized) "Area ✓" else "Set Area",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            modifier = Modifier
+                                .background(
+                                    if (state.videoSettings.areaCustomized) {
+                                        OghColors.Violet.copy(alpha = 0.72f)
+                                    } else {
+                                        Color.Black.copy(alpha = 0.52f)
+                                    },
+                                    MaterialTheme.shapes.large,
+                                )
+                                .clickable(enabled = !isPreparing, onClick = onSetArea)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
                     if (state.videoSettings.source.usesCameraPip) {
                         Text(
                             text = state.videoSettings.bothLayout.label,

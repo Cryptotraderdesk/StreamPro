@@ -17,6 +17,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -107,8 +108,17 @@ class ScreenCaptureService : Service() {
     private var screenSource: ReusableScreenSource? = null
     private var cameraPipOverlay: CameraPipOverlay? = null
     private var screenCropFilter: ScreenCleanCropFilterRender? = null
-    private var bothLayout: com.ogh.shared.domain.BothLayout = com.ogh.shared.domain.BothLayout.SPLIT
+    private var bothLayout: com.ogh.shared.domain.BothLayout = com.ogh.shared.domain.BothLayout.PIP
     private var bothSplitRatio: Float = 0.56f
+    private var areaLeft: Float = 0f
+    private var areaTop: Float = 0.044f
+    private var areaWidth: Float = 1f
+    private var areaHeight: Float = 0.956f
+    private var areaCustomized: Boolean = false
+    private var keepScreenAwake: Boolean = true
+    private var screenWakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    var onExternalBothLayoutChanged: ((layout: com.ogh.shared.domain.BothLayout, splitRatio: Float) -> Unit)? = null
     private var floatingFacecam: FloatingFacecamOverlay? = null
     private var liveTimerOverlay: LiveTimerOverlay? = null
     private var streamStartEpochMs: Long = 0L
@@ -388,7 +398,16 @@ class ScreenCaptureService : Service() {
         pipCircle = videoSettings.pipCircle
         bothLayout = videoSettings.bothLayout
         bothSplitRatio = videoSettings.bothSplitRatio
+        areaLeft = videoSettings.areaLeft
+        areaTop = videoSettings.areaTop
+        areaWidth = videoSettings.areaWidth
+        areaHeight = videoSettings.areaHeight
+        areaCustomized = videoSettings.areaCustomized
+        keepScreenAwake = videoSettings.keepScreenAwake
         cameraPipOverlay?.updateLayout(bothLayout, bothSplitRatio)
+        val eff = effectiveAreaRect()
+        cameraPipOverlay?.updateArea(eff[0], eff[1], eff[2], eff[3])
+        screenCropFilter?.updateArea(eff[0], eff[1], eff[2], eff[3])
         pauseImageUri = videoSettings.pauseImageUri
     }
 
@@ -687,12 +706,14 @@ class ScreenCaptureService : Service() {
                 startedIndices.add(index)
             }
             streamStartEpochMs = System.currentTimeMillis()
+            acquireScreenWakeLock()
             startLiveTimerOverlay()
             if (selectedVideoSource.usesCameraPip && !videoPaused) {
                 startCameraPip()
             } else if (selectedVideoSource == VideoSource.SCREEN && !videoPaused) {
                 startScreenCleanCrop()
             }
+            runCatching { multiStream.requestKeyframe() }
             updateNotification("Streaming in progress…")
             true
         }.getOrElse { error ->
@@ -707,6 +728,7 @@ class ScreenCaptureService : Service() {
     /** Stops the active RTMP stream. */
     @Synchronized
     fun stopStream() {
+        releaseScreenWakeLock()
         stopLiveTimerOverlay()
         streamStartEpochMs = 0L
         stopCameraPip()
@@ -937,6 +959,7 @@ class ScreenCaptureService : Service() {
         connectionCallback = null
         onExternalStateChanged = null
         onExternalPipPrefsChanged = null
+        onExternalBothLayoutChanged = null
         onExternalStopRequested = null
         statusRouter.clear()
         destinationCount = 1
@@ -983,12 +1006,14 @@ class ScreenCaptureService : Service() {
     private fun prepareVideoEncoder(): Boolean = try {
         multiStream.getGlInterface().setAspectRatioMode(AspectRatioMode.Fill)
     
+        multiStream.getGlInterface().setForceRender(true, videoConfig.fps.coerceAtLeast(24))
         val rotation = if (selectedAspect.isPortrait) 90 else 0
         val prepared = multiStream.prepareVideo(
             videoConfig.width,
             videoConfig.height,
             videoConfig.bitrate,
             fps = videoConfig.fps,
+            iFrameInterval = 1,
             rotation = rotation,
         )
     
@@ -1008,9 +1033,15 @@ class ScreenCaptureService : Service() {
         if (!::multiStream.isInitialized) return
         if (selectedVideoSource.isCameraOnly) {
             applyCameraOrientation(orientation)
-        } else if (selectedVideoSource.usesCameraPip) {
-            floatingFacecam?.updateOrientation()
-            cameraPipOverlay?.updateOrientation()
+        } else {
+            screenSource?.refreshOrientation()
+            val eff = effectiveAreaRect()
+            screenCropFilter?.updateArea(eff[0], eff[1], eff[2], eff[3])
+            if (selectedVideoSource.usesCameraPip) {
+                floatingFacecam?.updateOrientation()
+                cameraPipOverlay?.updateArea(eff[0], eff[1], eff[2], eff[3])
+                cameraPipOverlay?.updateOrientation()
+            }
         }
     }
 
@@ -1061,10 +1092,55 @@ class ScreenCaptureService : Service() {
         cameraPipOverlay?.updateLayout(bothLayout, bothSplitRatio)
     }
 
+    @Synchronized
+    fun updateCaptureArea(left: Float, top: Float, width: Float, height: Float, customized: Boolean) {
+        areaLeft = left
+        areaTop = top
+        areaWidth = width
+        areaHeight = height
+        areaCustomized = customized
+        val eff = effectiveAreaRect()
+        screenCropFilter?.updateArea(eff[0], eff[1], eff[2], eff[3])
+        cameraPipOverlay?.updateArea(eff[0], eff[1], eff[2], eff[3])
+    }
+
+    private fun effectiveAreaRect(): FloatArray {
+        if (areaCustomized) {
+            return floatArrayOf(areaLeft, areaTop, areaWidth, areaHeight)
+        }
+        val cw = (screenSource?.captureWidth ?: resources.displayMetrics.widthPixels).toFloat()
+        val ch = (screenSource?.captureHeight ?: resources.displayMetrics.heightPixels).toFloat()
+        return AreaSelectorOverlay.defaultAreaForDisplay(cw, ch, selectedAspect)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireScreenWakeLock() {
+        if (!keepScreenAwake) return
+        releaseScreenWakeLock()
+        runCatching {
+            val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+            val lock = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                "StreamPro:LiveScreenWakeLock",
+            )
+            lock.setReferenceCounted(false)
+            lock.acquire(6 * 60 * 60 * 1000L)
+            screenWakeLock = lock
+        }
+    }
+
+    private fun releaseScreenWakeLock() {
+        runCatching {
+            screenWakeLock?.let { if (it.isHeld) it.release() }
+        }
+        screenWakeLock = null
+    }
+
     private fun startScreenCleanCrop() {
         stopScreenCleanCrop()
         if (!::multiStream.isInitialized) return
-        val filter = ScreenCleanCropFilterRender()
+        val eff = effectiveAreaRect()
+        val filter = ScreenCleanCropFilterRender(eff[0], eff[1], eff[2], eff[3])
         screenCropFilter = filter
         runCatching { multiStream.getGlInterface().addFilter(filter) }
     }
@@ -1081,9 +1157,8 @@ class ScreenCaptureService : Service() {
         stopCameraPip()
         if (!::multiStream.isInitialized) return false
 
-        // Always compose Camera2 directly inside RootEncoder's OpenGL ES pipeline so
-        // Single-App AND Entire-Screen capture both include the camera cleanly with zero borders.
         val (width, height) = encodedVideoDimensions()
+        val eff = effectiveAreaRect()
         val overlay = CameraPipOverlay(
             context = applicationContext,
             glInterface = multiStream.getGlInterface(),
@@ -1091,6 +1166,27 @@ class ScreenCaptureService : Service() {
             streamHeight = height,
             initialLayout = bothLayout,
             initialSplitRatio = bothSplitRatio,
+            initialPipLeft = pipLeft,
+            initialPipTop = pipTop,
+            initialSizeIndex = pipSizeIndex,
+            initialCircle = pipCircle,
+            initialArea = eff,
+            onPrefsChanged = { left, top, sizeIndex, isCircle ->
+                pipLeft = left
+                pipTop = top
+                pipSizeIndex = sizeIndex
+                pipCircle = isCircle
+                projectionCallbackHandler.post {
+                    onExternalPipPrefsChanged?.invoke(left, top, sizeIndex, isCircle)
+                }
+            },
+            onLayoutChanged = { layout, ratio ->
+                bothLayout = layout
+                bothSplitRatio = ratio
+                projectionCallbackHandler.post {
+                    onExternalBothLayoutChanged?.invoke(layout, ratio)
+                }
+            },
         )
         return if (overlay.start()) {
             cameraPipOverlay = overlay

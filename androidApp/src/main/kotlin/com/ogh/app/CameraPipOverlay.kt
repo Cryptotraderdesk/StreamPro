@@ -4,7 +4,13 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Matrix as AndroidMatrix
+import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -14,24 +20,25 @@ import android.hardware.display.DisplayManager
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import android.util.Size
+import android.util.TypedValue
 import android.view.Display
-import android.view.Surface
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
-import android.os.Build
-import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.TextureView
+import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
-import kotlin.math.roundToInt
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.ogh.shared.domain.BothLayout
 import com.pedro.encoder.input.gl.render.filters.BaseFilterRender
@@ -41,13 +48,17 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
- * Lightweight GPU filter for Screen-only mode that trims the top Android status bar
- * (clock/network/battery) edge-to-edge without adding any black borders.
+ * Lightweight GPU filter for Screen-only mode that maps the exact user-selected
+ * 9:16 or 16:9 capture area (uAreaRect) edge-to-edge onto the stream with zero black borders.
  */
 internal class ScreenCleanCropFilterRender(
-    private val topCropFraction: Float = 0.044f,
+    initialLeft: Float = 0f,
+    initialTop: Float = 0.044f,
+    initialWidth: Float = 1f,
+    initialHeight: Float = 0.956f,
 ) : BaseFilterRender() {
 
     companion object {
@@ -64,12 +75,14 @@ internal class ScreenCleanCropFilterRender(
         private const val FRAGMENT_SHADER = """
             precision mediump float;
             uniform sampler2D uSampler;
-            uniform float uTopCrop;
+            uniform vec4 uAreaRect;
             varying vec2 vTextureCoord;
             void main() {
+                float x = vTextureCoord.x;
                 float yFromTop = 1.0 - vTextureCoord.y;
-                float mappedYFromTop = clamp(uTopCrop + yFromTop * (1.0 - uTopCrop), 0.0, 1.0);
-                gl_FragColor = texture2D(uSampler, vec2(vTextureCoord.x, 1.0 - mappedYFromTop));
+                float sx = clamp(uAreaRect.x + x * uAreaRect.z, 0.0, 1.0);
+                float syFromTop = clamp(uAreaRect.y + yFromTop * uAreaRect.w, 0.0, 1.0);
+                gl_FragColor = texture2D(uSampler, vec2(sx, 1.0 - syFromTop));
             }
         """
 
@@ -94,14 +107,28 @@ internal class ScreenCleanCropFilterRender(
     private var aPositionHandle = -1
     private var aTextureHandle = -1
     private var uSamplerHandle = -1
-    private var uTopCropHandle = -1
+    private var uAreaRectHandle = -1
+
+    @Volatile private var areaLeft = initialLeft
+    @Volatile private var areaTop = initialTop
+    @Volatile private var areaWidth = initialWidth
+    @Volatile private var areaHeight = initialHeight
+
+    fun updateArea(left: Float, top: Float, width: Float, height: Float) {
+        val w = width.coerceIn(0.15f, 1f)
+        val h = height.coerceIn(0.15f, 1f)
+        areaWidth = w
+        areaHeight = h
+        areaLeft = left.coerceIn(0f, (1f - w).coerceAtLeast(0f))
+        areaTop = top.coerceIn(0f, (1f - h).coerceAtLeast(0f))
+    }
 
     override fun initGlFilter(context: Context?) {
         program = GlUtil.createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         aPositionHandle = GLES20.glGetAttribLocation(program, "aPosition")
         aTextureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
         uSamplerHandle = GLES20.glGetUniformLocation(program, "uSampler")
-        uTopCropHandle = GLES20.glGetUniformLocation(program, "uTopCrop")
+        uAreaRectHandle = GLES20.glGetUniformLocation(program, "uAreaRect")
     }
 
     override fun drawFilter() {
@@ -119,7 +146,7 @@ internal class ScreenCleanCropFilterRender(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, previousTexId)
 
-        GLES20.glUniform1f(uTopCropHandle, topCropFraction.coerceIn(0f, 0.12f))
+        GLES20.glUniform4f(uAreaRectHandle, areaLeft, areaTop, areaWidth, areaHeight)
     }
 
     override fun disableResources() {
@@ -136,9 +163,9 @@ internal class ScreenCleanCropFilterRender(
 }
 
 /**
- * Custom OpenGL ES GPU composer that merges Screen capture + Camera2 directly inside
- * RootEncoder's video pipeline, so Single-App capture always includes the camera with
- * zero black borders across Top-Bottom Split, Side-by-Side (SBS), and PiP layouts.
+ * Custom OpenGL ES GPU composer that merges Screen capture (with exact 9:16 or 16:9 uAreaRect)
+ * + Camera2 directly inside RootEncoder's video pipeline, supporting variable draggable/resizable
+ * PiP (circle or rounded rect), Top-Bottom Split, and Side-by-Side (SBS) with zero black borders.
  */
 internal class CameraPipFilterRender(
     private val onSurfaceReady: (SurfaceTexture, Surface) -> Unit,
@@ -164,12 +191,13 @@ internal class CameraPipFilterRender(
             uniform mat4 uCamMatrix;
             uniform int uLayoutMode;
             uniform float uSplitRatio;
-            uniform float uTopCrop;
+            uniform vec4 uAreaRect;
             uniform vec4 uPipRect;
             uniform vec2 uPipPixelSize;
             uniform vec2 uCropScale;
             uniform int uCamRotation;
             uniform int uCamReady;
+            uniform int uPipCircle;
 
             varying vec2 vTextureCoord;
 
@@ -192,9 +220,10 @@ internal class CameraPipFilterRender(
                 return texture2D(uCamTex, camUv);
             }
 
-            vec4 sampleScreenCropped(float sx, float syFromTop) {
-                float mappedYFromTop = clamp(uTopCrop + syFromTop * (1.0 - uTopCrop), 0.0, 1.0);
-                return texture2D(uSampler, vec2(clamp(sx, 0.0, 1.0), 1.0 - mappedYFromTop));
+            vec4 sampleScreenArea(float ax, float ayFromTop) {
+                float sx = clamp(uAreaRect.x + ax * uAreaRect.z, 0.0, 1.0);
+                float syFromTop = clamp(uAreaRect.y + ayFromTop * uAreaRect.w, 0.0, 1.0);
+                return texture2D(uSampler, vec2(sx, 1.0 - syFromTop));
             }
 
             void main() {
@@ -202,10 +231,9 @@ internal class CameraPipFilterRender(
                 float yFromTop = 1.0 - vTextureCoord.y;
 
                 if (uLayoutMode == 0) {
-                    // Top-Bottom Split (full-width edge-to-edge, zero border, 1:1 unstretched chart)
+                    // Top-Bottom Split (edge-to-edge, unstretched 1:1 crop of selected area)
                     if (yFromTop < uSplitRatio) {
-                        float srcYFromTop = clamp(uTopCrop + yFromTop, 0.0, 1.0);
-                        gl_FragColor = texture2D(uSampler, vec2(x, 1.0 - srcYFromTop));
+                        gl_FragColor = sampleScreenArea(x, yFromTop);
                     } else {
                         if (uCamReady == 0) {
                             gl_FragColor = vec4(0.05, 0.05, 0.07, 1.0);
@@ -218,11 +246,11 @@ internal class CameraPipFilterRender(
                 }
 
                 if (uLayoutMode == 1) {
-                    // Side-by-Side (SBS): Left = Screen, Right = Camera (full-height edge-to-edge)
+                    // Side-by-Side (SBS): Left = Screen, Right = Camera (edge-to-edge)
                     if (x < uSplitRatio) {
                         float paneU = x / max(uSplitRatio, 0.01);
-                        float srcX = 0.5 + (paneU - 0.5) * uSplitRatio;
-                        gl_FragColor = sampleScreenCropped(srcX, yFromTop);
+                        float ax = 0.5 + (paneU - 0.5) * uSplitRatio;
+                        gl_FragColor = sampleScreenArea(ax, yFromTop);
                     } else {
                         if (uCamReady == 0) {
                             gl_FragColor = vec4(0.05, 0.05, 0.07, 1.0);
@@ -234,8 +262,8 @@ internal class CameraPipFilterRender(
                     return;
                 }
 
-                // PiP Overlay mode (full-screen screen + rounded corner camera)
-                vec4 bg = sampleScreenCropped(x, yFromTop);
+                // Variable Draggable/Resizable PiP Overlay mode
+                vec4 bg = sampleScreenArea(x, yFromTop);
                 if (uCamReady == 0) {
                     gl_FragColor = bg;
                     return;
@@ -251,17 +279,23 @@ internal class CameraPipFilterRender(
 
                 vec2 p = vec2(u, vFromTop) * uPipPixelSize;
                 vec2 halfSize = uPipPixelSize * 0.5;
-                float radius = min(halfSize.x, halfSize.y) * 0.14;
-                vec2 q = abs(p - halfSize) - (halfSize - vec2(radius));
-                float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+                float dist;
+                if (uPipCircle == 1) {
+                    float radius = min(halfSize.x, halfSize.y);
+                    dist = length(p - halfSize) - radius;
+                } else {
+                    float radius = min(halfSize.x, halfSize.y) * 0.14;
+                    vec2 q = abs(p - halfSize) - (halfSize - vec2(radius));
+                    dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+                }
                 if (dist > 0.0) {
                     gl_FragColor = bg;
                     return;
                 }
 
                 vec4 camColor = sampleCamera(u, vFromTop);
-                if (dist > -2.5) {
-                    gl_FragColor = mix(camColor, vec4(1.0, 1.0, 1.0, 1.0), 0.7);
+                if (dist > -3.0) {
+                    gl_FragColor = mix(camColor, vec4(1.0, 1.0, 1.0, 1.0), 0.8);
                 } else {
                     gl_FragColor = camColor;
                 }
@@ -296,27 +330,41 @@ internal class CameraPipFilterRender(
     private var uCamMatrixHandle = -1
     private var uLayoutModeHandle = -1
     private var uSplitRatioHandle = -1
-    private var uTopCropHandle = -1
+    private var uAreaRectHandle = -1
     private var uPipRectHandle = -1
     private var uPipPixelSizeHandle = -1
     private var uCropScaleHandle = -1
     private var uCamRotationHandle = -1
     private var uCamReadyHandle = -1
+    private var uPipCircleHandle = -1
 
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
 
     @Volatile private var frameReady = false
-    @Volatile private var layoutMode = 0 // 0 = SPLIT, 1 = SBS, 2 = PIP
+    @Volatile private var layoutMode = 2 // 0 = SPLIT, 1 = SBS, 2 = PIP
     @Volatile private var splitRatio = 0.56f
-    @Volatile private var topCrop = 0.044f
-    @Volatile private var pipLeft = 0.69f
-    @Volatile private var pipTop = 0.74f
-    @Volatile private var pipWidth = 0.28f
+    @Volatile private var areaLeft = 0f
+    @Volatile private var areaTop = 0.044f
+    @Volatile private var areaWidth = 1f
+    @Volatile private var areaHeight = 0.956f
+    @Volatile private var pipLeft = 0.66f
+    @Volatile private var pipTop = 0.68f
+    @Volatile private var pipWidth = 0.30f
     @Volatile private var pipHeight = 0.22f
+    @Volatile private var pipCircle = true
     @Volatile private var camRotationDegrees = 270
     @Volatile private var camPreviewWidth = 1280
     @Volatile private var camPreviewHeight = 720
+
+    fun updateArea(left: Float, top: Float, width: Float, height: Float) {
+        val w = width.coerceIn(0.15f, 1f)
+        val h = height.coerceIn(0.15f, 1f)
+        areaWidth = w
+        areaHeight = h
+        areaLeft = left.coerceIn(0f, (1f - w).coerceAtLeast(0f))
+        areaTop = top.coerceIn(0f, (1f - h).coerceAtLeast(0f))
+    }
 
     fun updateLayout(layout: BothLayout, ratio: Float) {
         layoutMode = when (layout) {
@@ -327,11 +375,12 @@ internal class CameraPipFilterRender(
         splitRatio = ratio.coerceIn(0.32f, 0.72f)
     }
 
-    fun updateRect(left: Float, top: Float, width: Float, height: Float) {
+    fun updateRect(left: Float, top: Float, width: Float, height: Float, isCircle: Boolean = pipCircle) {
         pipWidth = width.coerceIn(0.12f, 0.75f)
-        pipHeight = height.coerceIn(0.12f, 0.75f)
-        pipLeft = left.coerceIn(0.01f, (0.99f - pipWidth).coerceAtLeast(0.01f))
-        pipTop = top.coerceIn(0.01f, (0.99f - pipHeight).coerceAtLeast(0.01f))
+        pipHeight = height.coerceIn(0.10f, 0.75f)
+        pipLeft = left.coerceIn(0.0f, (1.0f - pipWidth).coerceAtLeast(0.0f))
+        pipTop = top.coerceIn(0.0f, (1.0f - pipHeight).coerceAtLeast(0.0f))
+        pipCircle = isCircle
     }
 
     fun updateCameraConfig(rotationDegrees: Int, previewWidth: Int, previewHeight: Int) {
@@ -349,12 +398,13 @@ internal class CameraPipFilterRender(
         uCamMatrixHandle = GLES20.glGetUniformLocation(program, "uCamMatrix")
         uLayoutModeHandle = GLES20.glGetUniformLocation(program, "uLayoutMode")
         uSplitRatioHandle = GLES20.glGetUniformLocation(program, "uSplitRatio")
-        uTopCropHandle = GLES20.glGetUniformLocation(program, "uTopCrop")
+        uAreaRectHandle = GLES20.glGetUniformLocation(program, "uAreaRect")
         uPipRectHandle = GLES20.glGetUniformLocation(program, "uPipRect")
         uPipPixelSizeHandle = GLES20.glGetUniformLocation(program, "uPipPixelSize")
         uCropScaleHandle = GLES20.glGetUniformLocation(program, "uCropScale")
         uCamRotationHandle = GLES20.glGetUniformLocation(program, "uCamRotation")
         uCamReadyHandle = GLES20.glGetUniformLocation(program, "uCamReady")
+        uPipCircleHandle = GLES20.glGetUniformLocation(program, "uPipCircle")
 
         GlUtil.createExternalTextures(1, camTexId, 0)
         val st = SurfaceTexture(camTexId[0]).apply {
@@ -402,8 +452,9 @@ internal class CameraPipFilterRender(
         val currentSplit = splitRatio
         GLES20.glUniform1i(uLayoutModeHandle, currentLayout)
         GLES20.glUniform1f(uSplitRatioHandle, currentSplit)
-        GLES20.glUniform1f(uTopCropHandle, topCrop)
+        GLES20.glUniform4f(uAreaRectHandle, areaLeft, areaTop, areaWidth, areaHeight)
         GLES20.glUniform1i(uCamReadyHandle, if (frameReady) 1 else 0)
+        GLES20.glUniform1i(uPipCircleHandle, if (pipCircle) 1 else 0)
 
         val halAlreadyRotated = abs(camMatrix[1]) > 0.5f || abs(camMatrix[4]) > 0.5f
         val effectiveRotation = if (halAlreadyRotated) 0 else camRotationDegrees
@@ -472,42 +523,74 @@ internal class CameraPipFilterRender(
 }
 
 /**
- * GPU-composited Camera2 overlay drawn directly onto RootEncoder's OpenGL pipeline
- * via [CameraPipFilterRender], ensuring Screen + Camera render together inside
- * Single-App AND Entire-Screen capture with zero black borders.
+ * Dual-surface GPU Camera2 composer + variable draggable/resizable floating preview.
+ * Dragging/resizing/reshaping the floating camera on screen updates the live stream
+ * position in real time with zero double-face across Single-App and Entire-Screen modes.
  */
 internal class CameraPipOverlay(
     private val context: Context,
     private val glInterface: GlInterface,
     private val streamWidth: Int,
     private val streamHeight: Int,
-    private val initialLayout: BothLayout = BothLayout.SPLIT,
+    private val initialLayout: BothLayout = BothLayout.PIP,
     private val initialSplitRatio: Float = 0.56f,
+    private val initialPipLeft: Float = 0.66f,
+    private val initialPipTop: Float = 0.68f,
+    private val initialSizeIndex: Int = 1,
+    private val initialCircle: Boolean = true,
+    private val initialArea: FloatArray = floatArrayOf(0f, 0.044f, 1f, 0.956f),
+    private val onPrefsChanged: (left: Float, top: Float, sizeIndex: Int, isCircle: Boolean) -> Unit = { _, _, _, _ -> },
+    private val onLayoutChanged: (layout: BothLayout, splitRatio: Float) -> Unit = { _, _ -> },
 ) {
     companion object {
         private const val TAG = "CameraPipOverlay"
         private const val TARGET_WIDTH = 1280
         private const val TARGET_HEIGHT = 720
+        private const val CONTROLS_HIDE_MS = 4500L
+        private val SIZE_FRACTIONS = floatArrayOf(0.22f, 0.30f, 0.38f, 0.48f)
+        private val SPLIT_PRESETS = floatArrayOf(0.56f, 0.50f, 0.65f, 0.42f)
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
     private var handlerThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var pipFilter: CameraPipFilterRender? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var sensorOrientation = 270
+    private var useFrontCamera = true
     private var isFrontCamera = true
     private var previewSize = Size(TARGET_WIDTH, TARGET_HEIGHT)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    private var localPreviewContainer: FrameLayout? = null
+
+    private var currentLayout: BothLayout = initialLayout
+    private var currentSplitRatio: Float = initialSplitRatio.coerceIn(0.32f, 0.72f)
+    private var pipLeftNorm: Float = initialPipLeft.coerceIn(0f, 0.85f)
+    private var pipTopNorm: Float = initialPipTop.coerceIn(0f, 0.85f)
+    private var sizeIndex: Int = initialSizeIndex.coerceIn(0, SIZE_FRACTIONS.lastIndex)
+    private var isCircle: Boolean = initialCircle
+
+    private var rootOverlay: LinearLayout? = null
+    private var camFrame: FrameLayout? = null
+    private var textureViewRef: TextureView? = null
+    private var controlsBar: LinearLayout? = null
+    private var modeBtn: TextView? = null
+    private var sizeBtn: TextView? = null
+    private var shapeBtn: TextView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
     private var localPreviewSurface: Surface? = null
-    private var activeCameraId: String? = null
     private var activeGlSurface: Surface? = null
+    private var controlsVisible = false
 
     @Volatile
     private var released = false
+
+    private val hideControlsRunnable = Runnable {
+        if (!released) setControlsVisible(false)
+    }
 
     fun start(): Boolean {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) !=
@@ -517,32 +600,29 @@ internal class CameraPipOverlay(
             return false
         }
 
-        val cameraId = selectCameraId() ?: run {
+        val cameraId = selectCameraId(preferFront = useFrontCamera) ?: run {
             Log.w(TAG, "No compatible camera found for PiP overlay")
             return false
         }
 
         return runCatching {
-            val characteristics = cameraManager.getCameraCharacteristics(cameraId)
-            sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
-            isFrontCamera = characteristics.get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_FRONT
-
-            previewSize = choosePreviewSize(characteristics)
+            configureCameraCharacteristics(cameraId)
             val thread = HandlerThread("StreamProPipCam").apply { start() }
             handlerThread = thread
             cameraHandler = Handler(thread.looper)
 
-            activeCameraId = cameraId
             attachLocalFloatingPreview()
+
             val filter = CameraPipFilterRender { surfaceTexture, targetSurface ->
                 if (released) return@CameraPipFilterRender
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
                 activeGlSurface = targetSurface
                 openCamera(cameraId, targetSurface)
             }.apply {
-                updateLayout(initialLayout, initialSplitRatio)
-                applyLayout(this)
+                updateArea(initialArea[0], initialArea[1], initialArea[2], initialArea[3])
+                updateLayout(currentLayout, currentSplitRatio)
+                syncFilterPipRect(this)
+                applyRotation(this)
             }
 
             pipFilter = filter
@@ -555,25 +635,60 @@ internal class CameraPipOverlay(
         }
     }
 
+    fun updateArea(left: Float, top: Float, width: Float, height: Float) {
+        if (released) return
+        pipFilter?.updateArea(left, top, width, height)
+    }
+
     fun updateLayout(layout: BothLayout, splitRatio: Float) {
         if (released) return
-        pipFilter?.updateLayout(layout, splitRatio)
+        currentLayout = layout
+        currentSplitRatio = splitRatio.coerceIn(0.32f, 0.72f)
+        pipFilter?.updateLayout(currentLayout, currentSplitRatio)
+        mainHandler.post { updateToolbarLabels() }
     }
 
     fun updateRect(left: Float, top: Float, width: Float, height: Float) {
         if (released) return
-        pipFilter?.updateRect(left, top, width, height)
+        pipLeftNorm = left.coerceIn(0f, (1f - width).coerceAtLeast(0f))
+        pipTopNorm = top.coerceIn(0f, (1f - height).coerceAtLeast(0f))
+        pipFilter?.updateRect(pipLeftNorm, pipTopNorm, width, height, isCircle)
     }
 
     fun updateOrientation() {
         val filter = pipFilter ?: return
         if (released) return
         runCatching { applyRotation(filter) }
+        mainHandler.post {
+            applyLocalPreviewTransform()
+            syncFilterPipRect(filter)
+        }
+    }
+
+    fun flipCamera() {
+        if (released) return
+        useFrontCamera = !useFrontCamera
+        val nextId = selectCameraId(preferFront = useFrontCamera) ?: return
+        val glSurf = activeGlSurface ?: return
+        val handler = cameraHandler ?: return
+        handler.post {
+            if (released || !glSurf.isValid) return@post
+            runCatching { captureSession?.stopRepeating() }
+            runCatching { captureSession?.close() }
+            captureSession = null
+            runCatching { cameraDevice?.close() }
+            cameraDevice = null
+
+            configureCameraCharacteristics(nextId)
+            pipFilter?.let { applyRotation(it) }
+            openCamera(nextId, glSurf)
+        }
     }
 
     fun stop() {
         if (released) return
         released = true
+        mainHandler.removeCallbacks(hideControlsRunnable)
 
         runCatching { captureSession?.stopRepeating() }
         runCatching { captureSession?.close() }
@@ -583,6 +698,7 @@ internal class CameraPipOverlay(
         cameraDevice = null
 
         detachLocalFloatingPreview()
+
         pipFilter?.let { filter ->
             runCatching { glInterface.removeFilter(filter) }
         }
@@ -593,14 +709,27 @@ internal class CameraPipOverlay(
         cameraHandler = null
     }
 
-    private fun applyLayout(filter: CameraPipFilterRender) {
-        val isPortraitStream = streamHeight >= streamWidth
-        if (isPortraitStream) {
-            filter.updateRect(left = 0.69f, top = 0.74f, width = 0.28f, height = 0.21f)
-        } else {
-            filter.updateRect(left = 0.77f, top = 0.68f, width = 0.20f, height = 0.27f)
-        }
-        applyRotation(filter)
+    private fun configureCameraCharacteristics(cameraId: String) {
+        val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+        sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+        isFrontCamera = characteristics.get(CameraCharacteristics.LENS_FACING) ==
+            CameraCharacteristics.LENS_FACING_FRONT
+        previewSize = choosePreviewSize(characteristics)
+    }
+
+    private fun computeStreamPipSize(): Pair<Float, Float> {
+        val wFrac = SIZE_FRACTIONS[sizeIndex]
+        val streamAspect = streamWidth.coerceAtLeast(1).toFloat() / streamHeight.coerceAtLeast(1).toFloat()
+        val boxAspect = if (isCircle) 1f else 0.78f
+        val hFrac = (wFrac * streamAspect / boxAspect).coerceIn(0.14f, 0.52f)
+        return wFrac to hFrac
+    }
+
+    private fun syncFilterPipRect(filter: CameraPipFilterRender) {
+        val (wFrac, hFrac) = computeStreamPipSize()
+        pipLeftNorm = pipLeftNorm.coerceIn(0f, (1f - wFrac).coerceAtLeast(0f))
+        pipTopNorm = pipTopNorm.coerceIn(0f, (1f - hFrac).coerceAtLeast(0f))
+        filter.updateRect(pipLeftNorm, pipTopNorm, wFrac, hFrac, isCircle)
     }
 
     private fun applyRotation(filter: CameraPipFilterRender) {
@@ -613,15 +742,17 @@ internal class CameraPipOverlay(
         filter.updateCameraConfig(cwRotation, previewSize.width, previewSize.height)
     }
 
-    private fun selectCameraId(): String? = runCatching {
+    private fun selectCameraId(preferFront: Boolean): String? = runCatching {
         val ids = cameraManager.cameraIdList
+        val targetFacing = if (preferFront) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
         ids.firstOrNull { id ->
             cameraManager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-        } ?: ids.firstOrNull { id ->
-            cameraManager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-        }
+                .get(CameraCharacteristics.LENS_FACING) == targetFacing
+        } ?: ids.firstOrNull()
     }.getOrNull()
 
     private fun choosePreviewSize(characteristics: CameraCharacteristics): Size {
@@ -727,15 +858,107 @@ internal class CameraPipOverlay(
         }
     }
 
+    private fun screenDimensions(): Pair<Int, Int> {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            val pt = Point()
+            @Suppress("DEPRECATION")
+            display.getRealSize(pt)
+            if (pt.x > 0 && pt.y > 0) return pt.x to pt.y
+        }
+        val m = context.resources.displayMetrics
+        return m.widthPixels.coerceAtLeast(1) to m.heightPixels.coerceAtLeast(1)
+    }
+
+    private fun localBoxPixels(): Pair<Int, Int> {
+        val (sw, _) = screenDimensions()
+        val w = (sw * SIZE_FRACTIONS[sizeIndex]).roundToInt().coerceIn(140, (sw * 0.55f).roundToInt())
+        val h = if (isCircle) w else (w * 1.28f).roundToInt()
+        return w to h
+    }
+
+    private fun applyLocalPreviewTransform() {
+        val tv = textureViewRef ?: return
+        val viewW = tv.width.toFloat()
+        val viewH = tv.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return
+        val bufW = previewSize.height.toFloat().coerceAtLeast(1f)
+        val bufH = previewSize.width.toFloat().coerceAtLeast(1f)
+        val scaleX: Float
+        val scaleY: Float
+        val viewAspect = viewW / viewH
+        val bufAspect = bufW / bufH
+        if (bufAspect > viewAspect) {
+            scaleX = bufAspect / viewAspect
+            scaleY = 1f
+        } else {
+            scaleX = 1f
+            scaleY = viewAspect / bufAspect
+        }
+        val m = AndroidMatrix()
+        m.setScale(scaleX, scaleY, viewW * 0.5f, viewH * 0.5f)
+        tv.setTransform(m)
+    }
+
+    private fun updateLocalBoxAppearance() {
+        val frame = camFrame ?: return
+        val density = context.resources.displayMetrics.density
+        val pad = (2 * density).roundToInt()
+        val (boxW, boxH) = localBoxPixels()
+        frame.layoutParams = LinearLayout.LayoutParams(boxW, boxH).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        frame.background = GradientDrawable().apply {
+            setColor(Color.BLACK)
+            cornerRadius = if (isCircle) boxW * 0.5f else 14f * density
+            setStroke(pad, Color.argb(200, 255, 255, 255))
+        }
+        frame.clipToOutline = true
+        frame.post { applyLocalPreviewTransform() }
+        rootOverlay?.let { root ->
+            overlayParams?.let { params ->
+                runCatching { windowManager.updateViewLayout(root, params) }
+            }
+        }
+    }
+
+    private fun updateToolbarLabels() {
+        modeBtn?.text = currentLayout.label
+        sizeBtn?.text = if (currentLayout == BothLayout.PIP) {
+            listOf("S", "M", "L", "XL")[sizeIndex]
+        } else {
+            "${(currentSplitRatio * 100).roundToInt()}%"
+        }
+        shapeBtn?.visibility = if (currentLayout == BothLayout.PIP) View.VISIBLE else View.GONE
+        shapeBtn?.text = if (isCircle) "○" else "▢"
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        controlsVisible = visible
+        controlsBar?.visibility = if (visible) View.VISIBLE else View.GONE
+        mainHandler.removeCallbacks(hideControlsRunnable)
+        if (visible) {
+            mainHandler.postDelayed(hideControlsRunnable, CONTROLS_HIDE_MS)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
     private fun attachLocalFloatingPreview() {
         if (!Settings.canDrawOverlays(context)) return
         mainHandler.post {
-            if (released || localPreviewContainer != null) return@post
+            if (released || rootOverlay != null) return@post
             runCatching {
                 val density = context.resources.displayMetrics.density
-                val boxW = (104 * density).roundToInt()
-                val boxH = (138 * density).roundToInt()
-                val pad = (2 * density).roundToInt()
+                fun dp(v: Int) = (v * density).roundToInt()
+                val pad = dp(2)
+                val (boxW, boxH) = localBoxPixels()
+                val (sw, sh) = screenDimensions()
+
+                val root = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                }
 
                 val textureView = TextureView(context).apply {
                     layoutParams = FrameLayout.LayoutParams(
@@ -747,6 +970,7 @@ internal class CameraPipOverlay(
                             st.setDefaultBufferSize(previewSize.width, previewSize.height)
                             localPreviewSurface?.release()
                             localPreviewSurface = Surface(st)
+                            applyLocalPreviewTransform()
                             val dev = cameraDevice
                             val glSurf = activeGlSurface
                             val handler = cameraHandler
@@ -759,8 +983,12 @@ internal class CameraPipOverlay(
                             }
                         }
 
-                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                            applyLocalPreviewTransform()
+                        }
+
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                             localPreviewSurface?.release()
                             localPreviewSurface = null
@@ -768,17 +996,92 @@ internal class CameraPipOverlay(
                         }
                     }
                 }
+                textureViewRef = textureView
 
                 val container = FrameLayout(context).apply {
                     setPadding(pad, pad, pad, pad)
+                    layoutParams = LinearLayout.LayoutParams(boxW, boxH)
                     background = GradientDrawable().apply {
                         setColor(Color.BLACK)
-                        cornerRadius = 14f * density
-                        setStroke(pad, Color.argb(180, 255, 255, 255))
+                        cornerRadius = if (isCircle) boxW * 0.5f else 14f * density
+                        setStroke(pad, Color.argb(200, 255, 255, 255))
                     }
                     clipToOutline = true
                     addView(textureView)
                 }
+                camFrame = container
+                root.addView(container)
+
+                fun makeChip(label: String, onClick: () -> Unit): TextView =
+                    TextView(context).apply {
+                        text = label
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(7), dp(4), dp(7), dp(4))
+                        background = GradientDrawable().apply {
+                            setColor(Color.argb(215, 20, 20, 28))
+                            cornerRadius = 8f * density
+                            setStroke(dp(1), Color.argb(120, 255, 255, 255))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply {
+                            marginStart = dp(2)
+                            marginEnd = dp(2)
+                        }
+                        setOnClickListener {
+                            onClick()
+                            setControlsVisible(true)
+                        }
+                    }
+
+                val bar = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(4), 0, 0)
+                    visibility = View.GONE
+                }
+                val mBtn = makeChip(currentLayout.label) {
+                    currentLayout = currentLayout.next()
+                    pipFilter?.updateLayout(currentLayout, currentSplitRatio)
+                    updateToolbarLabels()
+                    onLayoutChanged(currentLayout, currentSplitRatio)
+                }
+                val szBtn = makeChip("M") {
+                    if (currentLayout == BothLayout.PIP) {
+                        sizeIndex = (sizeIndex + 1) % SIZE_FRACTIONS.size
+                        updateLocalBoxAppearance()
+                        pipFilter?.let { syncFilterPipRect(it) }
+                        onPrefsChanged(pipLeftNorm, pipTopNorm, sizeIndex, isCircle)
+                    } else {
+                        val idx = SPLIT_PRESETS.indexOfFirst { abs(it - currentSplitRatio) < 0.03f }
+                        currentSplitRatio = SPLIT_PRESETS[(idx + 1) % SPLIT_PRESETS.size]
+                        pipFilter?.updateLayout(currentLayout, currentSplitRatio)
+                        onLayoutChanged(currentLayout, currentSplitRatio)
+                    }
+                    updateToolbarLabels()
+                }
+                val shBtn = makeChip(if (isCircle) "○" else "▢") {
+                    isCircle = !isCircle
+                    updateLocalBoxAppearance()
+                    pipFilter?.let { syncFilterPipRect(it) }
+                    updateToolbarLabels()
+                    onPrefsChanged(pipLeftNorm, pipTopNorm, sizeIndex, isCircle)
+                }
+                val flipBtn = makeChip("↻") { flipCamera() }
+
+                modeBtn = mBtn
+                sizeBtn = szBtn
+                shapeBtn = shBtn
+                bar.addView(mBtn)
+                bar.addView(szBtn)
+                bar.addView(shBtn)
+                bar.addView(flipBtn)
+                controlsBar = bar
+                root.addView(bar)
+                updateToolbarLabels()
 
                 val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -787,43 +1090,73 @@ internal class CameraPipOverlay(
                     WindowManager.LayoutParams.TYPE_PHONE
                 }
                 val params = WindowManager.LayoutParams(
-                    boxW,
-                    boxH,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
                     type,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT,
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
-                    x = (context.resources.displayMetrics.widthPixels - boxW - (12 * density).roundToInt()).coerceAtLeast(0)
-                    y = (context.resources.displayMetrics.heightPixels - boxH - (120 * density).roundToInt()).coerceAtLeast(0)
+                    x = (pipLeftNorm * sw).roundToInt().coerceIn(0, (sw - boxW).coerceAtLeast(0))
+                    y = (pipTopNorm * sh).roundToInt().coerceIn(0, (sh - boxH).coerceAtLeast(0))
                 }
+                overlayParams = params
 
                 var startX = 0
                 var startY = 0
                 var downX = 0f
                 var downY = 0f
+                var moved = false
                 container.setOnTouchListener { _, event ->
+                    val (curW, curH) = screenDimensions()
+                    val (curBoxW, curBoxH) = localBoxPixels()
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
                             startX = params.x
                             startY = params.y
                             downX = event.rawX
                             downY = event.rawY
+                            moved = false
                             true
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            params.x = (startX + (event.rawX - downX)).roundToInt()
-                            params.y = (startY + (event.rawY - downY)).roundToInt()
-                            runCatching { windowManager.updateViewLayout(container, params) }
+                            val dx = event.rawX - downX
+                            val dy = event.rawY - downY
+                            if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                                moved = true
+                            }
+                            if (moved) {
+                                val maxX = (curW - curBoxW).coerceAtLeast(0)
+                                val maxY = (curH - curBoxH).coerceAtLeast(0)
+                                params.x = (startX + dx).roundToInt().coerceIn(0, maxX)
+                                params.y = (startY + dy).roundToInt().coerceIn(0, maxY)
+                                runCatching { windowManager.updateViewLayout(root, params) }
+
+                                // Sync dragged position directly to live stream GPU PiP!
+                                val (wFrac, hFrac) = computeStreamPipSize()
+                                val fracX = if (maxX > 0) params.x.toFloat() / maxX.toFloat() else 0f
+                                val fracY = if (maxY > 0) params.y.toFloat() / maxY.toFloat() else 0f
+                                pipLeftNorm = (fracX * (1f - wFrac)).coerceIn(0f, (1f - wFrac).coerceAtLeast(0f))
+                                pipTopNorm = (fracY * (1f - hFrac)).coerceIn(0f, (1f - hFrac).coerceAtLeast(0f))
+                                pipFilter?.updateRect(pipLeftNorm, pipTopNorm, wFrac, hFrac, isCircle)
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            if (moved) {
+                                onPrefsChanged(pipLeftNorm, pipTopNorm, sizeIndex, isCircle)
+                            } else {
+                                setControlsVisible(!controlsVisible)
+                            }
                             true
                         }
                         else -> false
                     }
                 }
 
-                windowManager.addView(container, params)
-                localPreviewContainer = container
+                windowManager.addView(root, params)
+                rootOverlay = root
             }.onFailure { err ->
                 Log.w(TAG, "Local floating preview skipped: ${err.message}")
             }
@@ -832,10 +1165,17 @@ internal class CameraPipOverlay(
 
     private fun detachLocalFloatingPreview() {
         mainHandler.post {
-            localPreviewContainer?.let { view ->
+            rootOverlay?.let { view ->
                 runCatching { windowManager.removeView(view) }
             }
-            localPreviewContainer = null
+            rootOverlay = null
+            camFrame = null
+            textureViewRef = null
+            controlsBar = null
+            modeBtn = null
+            sizeBtn = null
+            shapeBtn = null
+            overlayParams = null
             runCatching { localPreviewSurface?.release() }
             localPreviewSurface = null
         }

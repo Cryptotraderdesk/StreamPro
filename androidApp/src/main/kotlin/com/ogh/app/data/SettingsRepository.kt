@@ -61,6 +61,11 @@ internal object SettingsJsonCodec {
             put("pipCircle", settings.videoSettings.pipCircle)
             put("bothLayout", settings.videoSettings.bothLayout.name)
             put("bothSplitRatio", settings.videoSettings.bothSplitRatio.toDouble())
+            put("areaLeft", settings.videoSettings.areaLeft.toDouble())
+            put("areaTop", settings.videoSettings.areaTop.toDouble())
+            put("areaWidth", settings.videoSettings.areaWidth.toDouble())
+            put("areaHeight", settings.videoSettings.areaHeight.toDouble())
+            put("areaCustomized", settings.videoSettings.areaCustomized)
             put("resolution", settings.videoSettings.resolution.name)
             put("fps", settings.videoSettings.fps)
             put("bitrate", settings.videoSettings.bitrate)
@@ -105,6 +110,16 @@ internal object SettingsJsonCodec {
                 bothLayout = enumValue(video?.optString("bothLayout"), defaults.videoSettings.bothLayout),
                 bothSplitRatio = (video?.optDouble("bothSplitRatio", defaults.videoSettings.bothSplitRatio.toDouble())
                     ?: defaults.videoSettings.bothSplitRatio.toDouble()).toFloat().coerceIn(0.32f, 0.72f),
+                areaLeft = (video?.optDouble("areaLeft", defaults.videoSettings.areaLeft.toDouble())
+                    ?: defaults.videoSettings.areaLeft.toDouble()).toFloat().coerceIn(0f, 0.85f),
+                areaTop = (video?.optDouble("areaTop", defaults.videoSettings.areaTop.toDouble())
+                    ?: defaults.videoSettings.areaTop.toDouble()).toFloat().coerceIn(0f, 0.85f),
+                areaWidth = (video?.optDouble("areaWidth", defaults.videoSettings.areaWidth.toDouble())
+                    ?: defaults.videoSettings.areaWidth.toDouble()).toFloat().coerceIn(0.15f, 1f),
+                areaHeight = (video?.optDouble("areaHeight", defaults.videoSettings.areaHeight.toDouble())
+                    ?: defaults.videoSettings.areaHeight.toDouble()).toFloat().coerceIn(0.15f, 1f),
+                areaCustomized = video?.optBoolean("areaCustomized", defaults.videoSettings.areaCustomized)
+                    ?: defaults.videoSettings.areaCustomized,
                 resolution = enumValue(
                     video?.optString("resolution"),
                     defaults.videoSettings.resolution,

@@ -37,8 +37,13 @@ data class VideoSettings(
     val pipTop: Float = 0.12f,
     val pipSizeIndex: Int = 1,
     val pipCircle: Boolean = true,
-    val bothLayout: BothLayout = BothLayout.SPLIT,
+    val bothLayout: BothLayout = BothLayout.PIP,
     val bothSplitRatio: Float = 0.56f,
+    val areaLeft: Float = 0f,
+    val areaTop: Float = 0.044f,
+    val areaWidth: Float = 1f,
+    val areaHeight: Float = 0.956f,
+    val areaCustomized: Boolean = false,
 )
 
 /** Video inputs supported without introducing a second encoding pipeline. */
