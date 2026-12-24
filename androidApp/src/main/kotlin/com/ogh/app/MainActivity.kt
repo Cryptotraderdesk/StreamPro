@@ -1061,21 +1061,43 @@ class MainActivity : ComponentActivity() {
         }.getOrDefault(false)
     }
 
+    private var preResolvedEndpoints: Map<DestinationType, String>? = null
+
     private fun requestProjectionOrStart() {
-        if (requiresMediaProjection(
-                viewModel.videoSettings.value,
-                viewModel.audioSettings.value,
-                Build.VERSION.SDK_INT,
-            )
-        ) {
-            screenCaptureLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
-        } else {
-            resolveEndpointsAndStartService(resultCode = null, data = null)
+        lifecycleScope.launch {
+            runCatching { resolveProviderEndpoints() }
+                .onSuccess { endpoints ->
+                    preResolvedEndpoints = endpoints
+                    viewModel.setProviderEndpoints(endpoints)
+                    if (requiresMediaProjection(
+                            viewModel.videoSettings.value,
+                            viewModel.audioSettings.value,
+                            Build.VERSION.SDK_INT,
+                        )
+                    ) {
+                        screenCaptureLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
+                    } else {
+                        startCaptureService(resultCode = null, data = null)
+                    }
+                }
+                .onFailure { error ->
+                    preResolvedEndpoints = null
+                    val message = error.message ?: "Could not prepare connected accounts"
+                    viewModel.preparationFailed(message)
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                }
         }
     }
 
-    /** Creates short-lived provider broadcasts only after all capture permissions are granted. */
+    /** Starts the capture service immediately after MediaProjection consent returns. */
     private fun resolveEndpointsAndStartService(resultCode: Int?, data: Intent?) {
+        val cached = preResolvedEndpoints
+        preResolvedEndpoints = null
+        if (cached != null) {
+            viewModel.setProviderEndpoints(cached)
+            startCaptureService(resultCode, data)
+            return
+        }
         lifecycleScope.launch {
             runCatching { resolveProviderEndpoints() }
                 .onSuccess { endpoints ->
@@ -1100,10 +1122,18 @@ class MainActivity : ComponentActivity() {
             usesCamera = video.source.usesCamera,
             usesMicrophone = audio.enableMicrophone,
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        }
+        if (started.isFailure) {
+            val msg = "Stream start blocked by Android: ${started.exceptionOrNull()?.message ?: "try again"}"
+            viewModel.preparationFailed(msg)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            return
         }
 
         lifecycleScope.launch {

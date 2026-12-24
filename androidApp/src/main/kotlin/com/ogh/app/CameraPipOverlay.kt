@@ -21,6 +21,17 @@ import android.util.Log
 import android.util.Size
 import android.view.Display
 import android.view.Surface
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.TextureView
+import android.view.WindowManager
+import android.widget.FrameLayout
+import kotlin.math.roundToInt
 import androidx.core.content.ContextCompat
 import com.ogh.shared.domain.BothLayout
 import com.pedro.encoder.input.gl.render.filters.BaseFilterRender
@@ -488,6 +499,12 @@ internal class CameraPipOverlay(
     private var sensorOrientation = 270
     private var isFrontCamera = true
     private var previewSize = Size(TARGET_WIDTH, TARGET_HEIGHT)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private var localPreviewContainer: FrameLayout? = null
+    private var localPreviewSurface: Surface? = null
+    private var activeCameraId: String? = null
+    private var activeGlSurface: Surface? = null
 
     @Volatile
     private var released = false
@@ -516,9 +533,12 @@ internal class CameraPipOverlay(
             handlerThread = thread
             cameraHandler = Handler(thread.looper)
 
+            activeCameraId = cameraId
+            attachLocalFloatingPreview()
             val filter = CameraPipFilterRender { surfaceTexture, targetSurface ->
                 if (released) return@CameraPipFilterRender
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
+                activeGlSurface = targetSurface
                 openCamera(cameraId, targetSurface)
             }.apply {
                 updateLayout(initialLayout, initialSplitRatio)
@@ -562,6 +582,7 @@ internal class CameraPipOverlay(
         runCatching { cameraDevice?.close() }
         cameraDevice = null
 
+        detachLocalFloatingPreview()
         pipFilter?.let { filter ->
             runCatching { glInterface.removeFilter(filter) }
         }
@@ -656,15 +677,19 @@ internal class CameraPipOverlay(
     ) {
         if (released || !targetSurface.isValid) return
         runCatching {
+            val targets = buildList {
+                add(targetSurface)
+                localPreviewSurface?.takeIf { it.isValid }?.let { add(it) }
+            }
             val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(targetSurface)
+                targets.forEach { addTarget(it) }
                 set(
                     CaptureRequest.CONTROL_AF_MODE,
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
                 )
             }
             device.createCaptureSession(
-                listOf(targetSurface),
+                targets,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         if (released) {
@@ -699,6 +724,120 @@ internal class CameraPipOverlay(
             Surface.ROTATION_180 -> 180
             Surface.ROTATION_270 -> 270
             else -> 0
+        }
+    }
+
+    private fun attachLocalFloatingPreview() {
+        if (!Settings.canDrawOverlays(context)) return
+        mainHandler.post {
+            if (released || localPreviewContainer != null) return@post
+            runCatching {
+                val density = context.resources.displayMetrics.density
+                val boxW = (104 * density).roundToInt()
+                val boxH = (138 * density).roundToInt()
+                val pad = (2 * density).roundToInt()
+
+                val textureView = TextureView(context).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    )
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                            st.setDefaultBufferSize(previewSize.width, previewSize.height)
+                            localPreviewSurface?.release()
+                            localPreviewSurface = Surface(st)
+                            val dev = cameraDevice
+                            val glSurf = activeGlSurface
+                            val handler = cameraHandler
+                            if (!released && dev != null && glSurf != null && glSurf.isValid && handler != null) {
+                                handler.post {
+                                    runCatching { captureSession?.close() }
+                                    captureSession = null
+                                    createPreviewSession(dev, glSurf, handler)
+                                }
+                            }
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            localPreviewSurface?.release()
+                            localPreviewSurface = null
+                            return true
+                        }
+                    }
+                }
+
+                val container = FrameLayout(context).apply {
+                    setPadding(pad, pad, pad, pad)
+                    background = GradientDrawable().apply {
+                        setColor(Color.BLACK)
+                        cornerRadius = 14f * density
+                        setStroke(pad, Color.argb(180, 255, 255, 255))
+                    }
+                    clipToOutline = true
+                    addView(textureView)
+                }
+
+                val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
+                }
+                val params = WindowManager.LayoutParams(
+                    boxW,
+                    boxH,
+                    type,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = (context.resources.displayMetrics.widthPixels - boxW - (12 * density).roundToInt()).coerceAtLeast(0)
+                    y = (context.resources.displayMetrics.heightPixels - boxH - (120 * density).roundToInt()).coerceAtLeast(0)
+                }
+
+                var startX = 0
+                var startY = 0
+                var downX = 0f
+                var downY = 0f
+                container.setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            startX = params.x
+                            startY = params.y
+                            downX = event.rawX
+                            downY = event.rawY
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            params.x = (startX + (event.rawX - downX)).roundToInt()
+                            params.y = (startY + (event.rawY - downY)).roundToInt()
+                            runCatching { windowManager.updateViewLayout(container, params) }
+                            true
+                        }
+                        else -> false
+                    }
+                }
+
+                windowManager.addView(container, params)
+                localPreviewContainer = container
+            }.onFailure { err ->
+                Log.w(TAG, "Local floating preview skipped: ${err.message}")
+            }
+        }
+    }
+
+    private fun detachLocalFloatingPreview() {
+        mainHandler.post {
+            localPreviewContainer?.let { view ->
+                runCatching { windowManager.removeView(view) }
+            }
+            localPreviewContainer = null
+            runCatching { localPreviewSurface?.release() }
+            localPreviewSurface = null
         }
     }
 }
