@@ -323,6 +323,15 @@ class StreamViewModel(
                 persistSettings()
             }
         }
+        service.onExternalPipPrefsChanged = { left, top, sizeIndex, isCircle ->
+            _videoSettings.value = _videoSettings.value.copy(
+                pipLeft = left,
+                pipTop = top,
+                pipSizeIndex = sizeIndex,
+                pipCircle = isCircle,
+            )
+            persistSettings()
+        }
 
         val targets = enabledStreamTargets()
         val endpoints = targets.map(PlannedEndpoint::endpoint)

@@ -1,6 +1,7 @@
 package com.ogh.app
 
 import android.Manifest
+import android.provider.Settings
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
@@ -798,6 +799,21 @@ class MainActivity : ComponentActivity() {
 
         viewModel.updateVideoSettings(viewModel.videoSettings.value.copy(source = source))
         if (source.usesScreen) ScreenCaptureService.instance?.clearPreview()
+        if (source == VideoSource.SCREEN_WITH_CAMERA && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Allow 'Display over other apps' for StreamPro so your live facecam floats over charts",
+                Toast.LENGTH_LONG,
+            ).show()
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            }
+        }
     }
 
     /** Initiates OAuth flow for a streaming provider. */

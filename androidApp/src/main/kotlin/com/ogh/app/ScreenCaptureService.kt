@@ -11,6 +11,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
@@ -72,9 +74,11 @@ class ScreenCaptureService : Service() {
         private const val EXTRA_USES_CAMERA = "uses_camera"
         private const val EXTRA_USES_MICROPHONE = "uses_microphone"
         private const val ACTION_TOGGLE_PIP_CAMERA = "com.ogh.app.action.TOGGLE_PIP_CAMERA"
+        private const val ACTION_TOGGLE_MINIMIZE_PIP = "com.ogh.app.action.TOGGLE_MINIMIZE_PIP"
         private const val ACTION_TOGGLE_PAUSE_VIDEO = "com.ogh.app.action.TOGGLE_PAUSE_VIDEO"
         private const val REQUEST_CODE_TOGGLE_PIP = 2001
         private const val REQUEST_CODE_TOGGLE_PAUSE = 2002
+        private const val REQUEST_CODE_TOGGLE_MINIMIZE = 2003
 
         /** Singleton reference — allows the Activity/ViewModel to communicate with the service. */
         @Volatile
@@ -102,6 +106,7 @@ class ScreenCaptureService : Service() {
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var screenSource: ReusableScreenSource? = null
     private var cameraPipOverlay: CameraPipOverlay? = null
+    private var floatingFacecam: FloatingFacecamOverlay? = null
     private val mediaProjectionManager: MediaProjectionManager by lazy {
         applicationContext.getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     }
@@ -114,6 +119,10 @@ class ScreenCaptureService : Service() {
     /** Notifies ViewModel when notification buttons toggle PiP camera or pause state. */
     @Volatile
     var onExternalStateChanged: ((source: VideoSource, paused: Boolean) -> Unit)? = null
+
+    /** Notifies ViewModel when user drags/resizes/reshapes the floating facecam. */
+    @Volatile
+    var onExternalPipPrefsChanged: ((left: Float, top: Float, sizeIndex: Int, isCircle: Boolean) -> Unit)? = null
 
     private val statusRouter = DestinationStatusRouter()
 
@@ -146,6 +155,10 @@ class ScreenCaptureService : Service() {
     private var systemAudioEnabled = false
     private var selectedVideoSource = VideoSource.SCREEN
     private var selectedAspect = StreamAspect.LANDSCAPE_16_9
+    private var pipLeft = 0.68f
+    private var pipTop = 0.12f
+    private var pipSizeIndex = 1
+    private var pipCircle = true
     private var pauseImageUri: String? = null
     private var videoPaused = false
     private var sessionPrepared = false
@@ -184,6 +197,10 @@ class ScreenCaptureService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE_PIP_CAMERA -> {
                 handleNotificationTogglePip()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_MINIMIZE_PIP -> {
+                handleNotificationToggleMinimize()
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_PAUSE_VIDEO -> {
@@ -354,6 +371,10 @@ class ScreenCaptureService : Service() {
         )
         selectedVideoSource = videoSettings.source
         selectedAspect = videoSettings.aspect
+        pipLeft = videoSettings.pipLeft
+        pipTop = videoSettings.pipTop
+        pipSizeIndex = videoSettings.pipSizeIndex
+        pipCircle = videoSettings.pipCircle
         pauseImageUri = videoSettings.pauseImageUri
     }
 
@@ -887,6 +908,7 @@ class ScreenCaptureService : Service() {
         sessionPrepared = false
         connectionCallback = null
         onExternalStateChanged = null
+        onExternalPipPrefsChanged = null
         statusRouter.clear()
         destinationCount = 1
         initializeStream(destinationCount)
@@ -963,6 +985,7 @@ class ScreenCaptureService : Service() {
         if (selectedVideoSource.isCameraOnly) {
             applyCameraOrientation(orientation)
         } else if (selectedVideoSource.usesCameraPip) {
+            floatingFacecam?.updateOrientation()
             cameraPipOverlay?.updateOrientation()
         }
     }
@@ -1010,6 +1033,56 @@ class ScreenCaptureService : Service() {
     private fun startCameraPip(): Boolean {
         stopCameraPip()
         if (!::multiStream.isInitialized) return false
+
+        // Primary mode: YouTube Live-style floating facecam over charts (no double face).
+        if (Settings.canDrawOverlays(this)) {
+            val floating = FloatingFacecamOverlay(
+                context = applicationContext,
+                initialLeft = pipLeft,
+                initialTop = pipTop,
+                initialSizeIndex = pipSizeIndex,
+                initialCircle = pipCircle,
+                onPrefsChanged = { left, top, sizeIndex, isCircle ->
+                    pipLeft = left
+                    pipTop = top
+                    pipSizeIndex = sizeIndex
+                    pipCircle = isCircle
+                    projectionCallbackHandler.post {
+                        onExternalPipPrefsChanged?.invoke(left, top, sizeIndex, isCircle)
+                    }
+                },
+                onTogglePause = {
+                    handleNotificationTogglePause()
+                },
+                onMinimizedChanged = { minimized ->
+                    projectionCallbackHandler.post {
+                        if (::multiStream.isInitialized && multiStream.isStreaming) {
+                            updateNotification(
+                                when {
+                                    videoPaused -> "Video hidden — stream remains live"
+                                    minimized -> "Facecam minimized to side"
+                                    else -> "Streaming in progress…"
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+            if (floating.start()) {
+                floatingFacecam = floating
+                return true
+            }
+        } else {
+            projectionCallbackHandler.post {
+                Toast.makeText(
+                    applicationContext,
+                    "Allow 'Display over other apps' in Settings to see live floating facecam",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+
+        // Fallback if overlay permission is not granted yet.
         val (width, height) = encodedVideoDimensions()
         val overlay = CameraPipOverlay(
             context = applicationContext,
@@ -1026,8 +1099,17 @@ class ScreenCaptureService : Service() {
     }
 
     private fun stopCameraPip() {
+        floatingFacecam?.stop()
+        floatingFacecam = null
         cameraPipOverlay?.stop()
         cameraPipOverlay = null
+    }
+
+    @Synchronized
+    private fun handleNotificationToggleMinimize() {
+        if (!::multiStream.isInitialized || !multiStream.isStreaming) return
+        if (selectedVideoSource != VideoSource.SCREEN_WITH_CAMERA || videoPaused) return
+        floatingFacecam?.toggleMinimized()
     }
 
     @Synchronized
@@ -1098,6 +1180,14 @@ class ScreenCaptureService : Service() {
                     camLabel,
                     serviceActionIntent(ACTION_TOGGLE_PIP_CAMERA, REQUEST_CODE_TOGGLE_PIP),
                 )
+                if (selectedVideoSource == VideoSource.SCREEN_WITH_CAMERA && !videoPaused && floatingFacecam != null) {
+                    val minLabel = if (floatingFacecam?.isMinimized == true) "Show Cam" else "Min Cam"
+                    builder.addAction(
+                        0,
+                        minLabel,
+                        serviceActionIntent(ACTION_TOGGLE_MINIMIZE_PIP, REQUEST_CODE_TOGGLE_MINIMIZE),
+                    )
+                }
             }
             val pauseLabel = if (videoPaused) "Show Video" else "Hide Video"
             builder.addAction(

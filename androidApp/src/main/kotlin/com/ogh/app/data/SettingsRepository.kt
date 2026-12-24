@@ -55,6 +55,10 @@ internal object SettingsJsonCodec {
         put("video", JSONObject().apply {
             put("source", settings.videoSettings.source.name)
             put("aspect", settings.videoSettings.aspect.name)
+            put("pipLeft", settings.videoSettings.pipLeft.toDouble())
+            put("pipTop", settings.videoSettings.pipTop.toDouble())
+            put("pipSizeIndex", settings.videoSettings.pipSizeIndex)
+            put("pipCircle", settings.videoSettings.pipCircle)
             put("resolution", settings.videoSettings.resolution.name)
             put("fps", settings.videoSettings.fps)
             put("bitrate", settings.videoSettings.bitrate)
@@ -88,6 +92,14 @@ internal object SettingsJsonCodec {
             videoSettings = VideoSettings(
                 source = enumValue(video?.optString("source"), defaults.videoSettings.source),
                 aspect = enumValue(video?.optString("aspect"), defaults.videoSettings.aspect),
+                pipLeft = (video?.optDouble("pipLeft", defaults.videoSettings.pipLeft.toDouble())
+                    ?: defaults.videoSettings.pipLeft.toDouble()).toFloat(),
+                pipTop = (video?.optDouble("pipTop", defaults.videoSettings.pipTop.toDouble())
+                    ?: defaults.videoSettings.pipTop.toDouble()).toFloat(),
+                pipSizeIndex = video?.optInt("pipSizeIndex", defaults.videoSettings.pipSizeIndex)
+                    ?: defaults.videoSettings.pipSizeIndex,
+                pipCircle = video?.optBoolean("pipCircle", defaults.videoSettings.pipCircle)
+                    ?: defaults.videoSettings.pipCircle,
                 resolution = enumValue(
                     video?.optString("resolution"),
                     defaults.videoSettings.resolution,

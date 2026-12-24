@@ -33,6 +33,10 @@ data class VideoSettings(
     val keepScreenAwake: Boolean = true,
     val pauseImageUri: String? = null,
     val aspect: StreamAspect = StreamAspect.LANDSCAPE_16_9,
+    val pipLeft: Float = 0.68f,
+    val pipTop: Float = 0.12f,
+    val pipSizeIndex: Int = 1,
+    val pipCircle: Boolean = true,
 )
 
 /** Video inputs supported without introducing a second encoding pipeline. */

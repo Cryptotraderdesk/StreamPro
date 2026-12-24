@@ -68,7 +68,7 @@ fun StreamPreview(
         videoSettings.source.usesScreen && streamState != StreamState.STREAMING -> PreviewMessage(
             title = if (videoSettings.source.usesCameraPip) "Screen + Cam selected" else "Screen selected",
             message = if (videoSettings.source.usesCameraPip) {
-                "Screen with corner front camera starts when you tap Go Live. Use notification for 1-tap Cam ON/OFF."
+                "Live floating facecam appears over your chart when you Go Live (select Entire screen). Drag anywhere, tap to resize or minimize to side."
             } else {
                 "Android will ask what to share when you tap Go Live."
             },
