@@ -7,6 +7,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,13 +79,13 @@ fun AboutScreen(
             // App name
             Column {
                 Text(
-                    text = "Ogh",
+                    text = "StreamPro",
                     style = MaterialTheme.typography.headlineLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Open-source mobile live streaming",
+                    text = "Free pro mobile live streaming · 9:16 & 16:9 · Floating Facecam · Live Timer",
                     style = MaterialTheme.typography.bodyLarge,
                     color = OghColors.OnSurfaceMuted,
                 )
@@ -102,6 +108,54 @@ fun AboutScreen(
                     InfoRow("Build", state.buildType)
                     InfoRow("Platform", state.platform)
                     InfoRow("Minimum", state.minimumPlatform)
+                }
+            }
+
+            // Creator & Community
+            Text(
+                text = "CREATOR & COMMUNITY",
+                style = MaterialTheme.typography.labelSmall,
+                color = OghColors.OnSurfaceMuted,
+                letterSpacing = 1.sp,
+            )
+            Card(
+                shape = RoundedCornerShape(8.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                ),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    LinkRow(
+                        label = "Subscribe on YouTube",
+                        subtitle = "youtube.com/@kamlesshmaurya",
+                        enabled = true,
+                    ) {
+                        onOpenUrl("https://www.youtube.com/@kamlesshmaurya?sub_confirmation=1")
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                        thickness = 0.5.dp,
+                        color = OghColors.Outline,
+                    )
+                    LinkRow(
+                        label = "Follow on X (Twitter)",
+                        subtitle = "x.com/kamlesshmaurya",
+                        enabled = true,
+                    ) {
+                        onOpenUrl("https://x.com/kamlesshmaurya")
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                        thickness = 0.5.dp,
+                        color = OghColors.Outline,
+                    )
+                    LinkRow(
+                        label = "Check Free Updates",
+                        subtitle = "github.com/Cryptotraderdesk/StreamPro/releases",
+                        enabled = true,
+                    ) {
+                        onOpenUrl("https://github.com/Cryptotraderdesk/StreamPro/releases")
+                    }
                 }
             }
 
@@ -154,7 +208,7 @@ fun AboutScreen(
                 ),
             ) {
                 Text(
-                    text = "Ogh stores streaming credentials only on this device using Android Keystore encryption. Connecting YouTube grants Ogh permission to identify your channel and manage broadcasts you create. Ogh does not operate an analytics, advertising, account, or media-relay service.",
+                    text = "StreamPro stores streaming credentials only on this device using Android Keystore encryption. Connecting YouTube grants StreamPro permission to identify your channel and manage broadcasts you create. StreamPro does not operate an analytics, advertising, account, or media-relay service.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = OghColors.OnSurfaceMuted,
                     modifier = Modifier.padding(18.dp),
@@ -186,7 +240,7 @@ fun AboutScreen(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = "Free to use, modify, and distribute.",
+                        text = "Free to use, modify, and distribute. Customized by @kamlesshmaurya based on the open-source Ogh project.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = OghColors.OnSurfaceMuted,
                     )
@@ -253,4 +307,77 @@ private fun LinkRow(
         }
         OghIconImage(OghIcon.CHEVRON_RIGHT, tint = OghColors.OnSurfaceMuted)
     }
+}
+
+@Composable
+fun CreatorWelcomeDialog(
+    onOpenYouTube: () -> Unit,
+    onOpenX: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var ytClicked by remember { mutableStateOf(false) }
+    var xClicked by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Welcome to StreamPro",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "100% Free mobile live streaming with 9:16 & 16:9 formats, draggable floating facecam, and live timer.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = OghColors.OnSurfaceMuted,
+                )
+                Text(
+                    text = "Subscribe & Follow @kamlesshmaurya for free updates and pro tips:",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Button(
+                    onClick = {
+                        ytClicked = true
+                        onOpenYouTube()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFD32F2F),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text(
+                        text = if (ytClicked) "✓ YouTube Opened (@kamlesshmaurya)" else "▶ Subscribe on YouTube (@kamlesshmaurya)",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        xClicked = true
+                        onOpenX()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        text = if (xClicked) "✓ X Opened (@kamlesshmaurya)" else "𝕏 Follow on X (@kamlesshmaurya)",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Continue Free",
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        },
+    )
 }
