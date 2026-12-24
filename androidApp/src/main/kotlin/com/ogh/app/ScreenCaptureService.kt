@@ -107,6 +107,8 @@ class ScreenCaptureService : Service() {
     private var screenSource: ReusableScreenSource? = null
     private var cameraPipOverlay: CameraPipOverlay? = null
     private var floatingFacecam: FloatingFacecamOverlay? = null
+    private var liveTimerOverlay: LiveTimerOverlay? = null
+    private var streamStartEpochMs: Long = 0L
     private val mediaProjectionManager: MediaProjectionManager by lazy {
         applicationContext.getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     }
@@ -123,6 +125,10 @@ class ScreenCaptureService : Service() {
     /** Notifies ViewModel when user drags/resizes/reshapes the floating facecam. */
     @Volatile
     var onExternalPipPrefsChanged: ((left: Float, top: Float, sizeIndex: Int, isCircle: Boolean) -> Unit)? = null
+
+    /** Notifies ViewModel when the user confirms Stop from the floating LIVE pill. */
+    @Volatile
+    var onExternalStopRequested: (() -> Unit)? = null
 
     private val statusRouter = DestinationStatusRouter()
 
@@ -234,6 +240,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun releasePipeline() {
+        stopLiveTimerOverlay()
+        streamStartEpochMs = 0L
         stopCameraPip()
         stopStream()
         if (::multiStream.isInitialized && multiStream.isOnPreview) {
@@ -668,6 +676,8 @@ class ScreenCaptureService : Service() {
                 multiStream.startStream(MultiType.RTMP, index, endpoint)
                 startedIndices.add(index)
             }
+            streamStartEpochMs = System.currentTimeMillis()
+            startLiveTimerOverlay()
             if (selectedVideoSource.usesCameraPip && !videoPaused) startCameraPip()
             updateNotification("Streaming in progress…")
             true
@@ -683,6 +693,8 @@ class ScreenCaptureService : Service() {
     /** Stops the active RTMP stream. */
     @Synchronized
     fun stopStream() {
+        stopLiveTimerOverlay()
+        streamStartEpochMs = 0L
         stopCameraPip()
         if (::multiStream.isInitialized && multiStream.isStreaming) {
             Log.i(TAG, "Stopping stream")
@@ -896,6 +908,8 @@ class ScreenCaptureService : Service() {
     /** Ends a session and releases projection/audio data while keeping a bound preview host usable. */
     @Synchronized
     fun finishSession() {
+        stopLiveTimerOverlay()
+        streamStartEpochMs = 0L
         stopCameraPip()
         stopStream()
         if (multiStream.isOnPreview) runCatching { multiStream.stopPreview() }
@@ -909,6 +923,7 @@ class ScreenCaptureService : Service() {
         connectionCallback = null
         onExternalStateChanged = null
         onExternalPipPrefsChanged = null
+        onExternalStopRequested = null
         statusRouter.clear()
         destinationCount = 1
         initializeStream(destinationCount)
@@ -981,6 +996,7 @@ class ScreenCaptureService : Service() {
 
     @Synchronized
     private fun onPhysicalOrientationChanged(orientation: PhysicalOrientation) {
+        liveTimerOverlay?.clampToScreen()
         if (!::multiStream.isInitialized) return
         if (selectedVideoSource.isCameraOnly) {
             applyCameraOrientation(orientation)
@@ -1098,6 +1114,32 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun startLiveTimerOverlay() {
+        stopLiveTimerOverlay()
+        val overlay = LiveTimerOverlay(
+            context = applicationContext,
+            onTogglePause = { handleNotificationTogglePause() },
+            onStopStream = { handleExternalStopStream() },
+        )
+        if (overlay.start()) {
+            liveTimerOverlay = overlay
+        }
+    }
+
+    private fun stopLiveTimerOverlay() {
+        liveTimerOverlay?.stop()
+        liveTimerOverlay = null
+    }
+
+    private fun handleExternalStopStream() {
+        val callback = onExternalStopRequested
+        if (callback != null) {
+            projectionCallbackHandler.post { callback.invoke() }
+        } else {
+            finishSession()
+        }
+    }
+
     private fun stopCameraPip() {
         floatingFacecam?.stop()
         floatingFacecam = null
@@ -1169,6 +1211,10 @@ class ScreenCaptureService : Service() {
             .setOngoing(true)
 
         if (::multiStream.isInitialized && multiStream.isStreaming) {
+            liveTimerOverlay?.setPaused(videoPaused)
+            if (streamStartEpochMs > 0L) {
+                builder.setUsesChronometer(true).setWhen(streamStartEpochMs)
+            }
             if (selectedVideoSource.usesScreen) {
                 val camLabel = if (selectedVideoSource == VideoSource.SCREEN_WITH_CAMERA) {
                     "Cam OFF"

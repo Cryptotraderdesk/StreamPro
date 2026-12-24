@@ -332,6 +332,9 @@ class StreamViewModel(
             )
             persistSettings()
         }
+        service.onExternalStopRequested = {
+            stopStreaming()
+        }
 
         val targets = enabledStreamTargets()
         val endpoints = targets.map(PlannedEndpoint::endpoint)
