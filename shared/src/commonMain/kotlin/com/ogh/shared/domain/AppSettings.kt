@@ -32,9 +32,19 @@ data class VideoSettings(
     val lockOrientation: Boolean = true,
     val keepScreenAwake: Boolean = true,
     val pauseImageUri: String? = null,
+    val aspect: StreamAspect = StreamAspect.LANDSCAPE_16_9,
 )
 
 /** Video inputs supported without introducing a second encoding pipeline. */
+enum class StreamAspect(val label: String) {
+    LANDSCAPE_16_9("16:9"),
+    PORTRAIT_9_16("9:16"),
+    ;
+
+    val isPortrait: Boolean
+        get() = this == PORTRAIT_9_16
+}
+
 enum class VideoSource(val displayName: String) {
     SCREEN("Screen"),
     SCREEN_WITH_CAMERA("Screen + Cam"),

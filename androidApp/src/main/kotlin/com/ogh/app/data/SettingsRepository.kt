@@ -54,6 +54,7 @@ internal object SettingsJsonCodec {
         put("schemaVersion", 1)
         put("video", JSONObject().apply {
             put("source", settings.videoSettings.source.name)
+            put("aspect", settings.videoSettings.aspect.name)
             put("resolution", settings.videoSettings.resolution.name)
             put("fps", settings.videoSettings.fps)
             put("bitrate", settings.videoSettings.bitrate)
@@ -86,6 +87,7 @@ internal object SettingsJsonCodec {
         AppSettings(
             videoSettings = VideoSettings(
                 source = enumValue(video?.optString("source"), defaults.videoSettings.source),
+                aspect = enumValue(video?.optString("aspect"), defaults.videoSettings.aspect),
                 resolution = enumValue(
                     video?.optString("resolution"),
                     defaults.videoSettings.resolution,

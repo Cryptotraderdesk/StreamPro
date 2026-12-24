@@ -43,6 +43,7 @@ import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.DestinationConnectionStatus
 import com.ogh.shared.domain.VideoConfig
 import com.ogh.shared.domain.VideoSettings
+import com.ogh.shared.domain.StreamAspect
 import com.ogh.shared.domain.VideoSource
 
 /**
@@ -144,6 +145,7 @@ class ScreenCaptureService : Service() {
     private var micEnabled = true
     private var systemAudioEnabled = false
     private var selectedVideoSource = VideoSource.SCREEN
+    private var selectedAspect = StreamAspect.LANDSCAPE_16_9
     private var pauseImageUri: String? = null
     private var videoPaused = false
     private var sessionPrepared = false
@@ -154,6 +156,7 @@ class ScreenCaptureService : Service() {
 
     private data class PreviewConfiguration(
         val source: VideoSource,
+        val aspect: StreamAspect,
         val width: Int,
         val height: Int,
         val fps: Int,
@@ -335,6 +338,7 @@ class ScreenCaptureService : Service() {
 
     private fun VideoSettings.previewConfiguration() = PreviewConfiguration(
         source = source,
+        aspect = aspect,
         width = resolution.width,
         height = resolution.height,
         fps = fps,
@@ -349,6 +353,7 @@ class ScreenCaptureService : Service() {
             bitrate = videoSettings.bitrate,
         )
         selectedVideoSource = videoSettings.source
+        selectedAspect = videoSettings.aspect
         pauseImageUri = videoSettings.pauseImageUri
     }
 
@@ -933,12 +938,13 @@ class ScreenCaptureService : Service() {
             },
         )
     
+        val rotation = if (selectedAspect.isPortrait) 90 else 0
         val prepared = multiStream.prepareVideo(
             videoConfig.width,
             videoConfig.height,
             videoConfig.bitrate,
             fps = videoConfig.fps,
-            rotation = 0,
+            rotation = rotation,
         )
     
         if (prepared) {
@@ -975,12 +981,16 @@ class ScreenCaptureService : Service() {
 
             // Changes only the stream viewport.
             // Do not derive this from encoder rotation or preview dimensions.
-            setStreamIsPortrait(orientation.isPortrait)
+            setStreamIsPortrait(selectedAspect.isPortrait)
         }
     }
 
     private fun encodedVideoDimensions(): Pair<Int, Int> =
-        videoConfig.width to videoConfig.height
+        if (selectedAspect.isPortrait) {
+            videoConfig.height to videoConfig.width
+        } else {
+            videoConfig.width to videoConfig.height
+        }
 
     // --- Notification ---
 
@@ -988,7 +998,7 @@ class ScreenCaptureService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Ogh Streaming",
+                "StreamPro Streaming",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description = "Active streaming notification"
@@ -1070,7 +1080,7 @@ class ScreenCaptureService : Service() {
 
     private fun buildNotification(text: String): android.app.Notification {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Ogh")
+            .setContentTitle("StreamPro")
             .setContentText(text)
             .setSmallIcon(R.mipmap.ic_notification)
             .setSilent(true)

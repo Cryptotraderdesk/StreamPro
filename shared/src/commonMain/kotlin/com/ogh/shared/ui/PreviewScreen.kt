@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -108,6 +109,7 @@ fun PreviewScreen(
     onSelectScreen: () -> Unit,
     onSelectScreenWithCamera: () -> Unit = {},
     onSelectCamera: () -> Unit,
+    onToggleAspect: () -> Unit = {},
     onToggleMicrophone: () -> Unit,
     onToggleSystemAudio: () -> Unit,
     onStartStream: () -> Unit,
@@ -169,6 +171,23 @@ fun PreviewScreen(
                     verticalArrangement = Arrangement.spacedBy(OghSpacing.Medium),
                 ) {
                     Box(Modifier.fillMaxWidth().heightIn(min = 38.dp)) {
+                        Text(
+                            text = state.videoSettings.aspect.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .background(
+                                    if (!isActive && !isPreparing) {
+                                        OghColors.Violet.copy(alpha = 0.85f)
+                                    } else {
+                                        Color.Black.copy(alpha = 0.55f)
+                                    },
+                                    MaterialTheme.shapes.large,
+                                )
+                                .clickable(enabled = !isActive && !isPreparing, onClick = onToggleAspect)
+                                .padding(horizontal = OghSpacing.Medium, vertical = OghSpacing.Small),
+                        )
                         OghMark(
                             modifier = Modifier
                                 .size(38.dp)

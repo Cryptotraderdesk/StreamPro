@@ -11,21 +11,280 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.util.Size
 import android.view.Display
 import android.view.Surface
 import androidx.core.content.ContextCompat
-import com.pedro.encoder.input.gl.render.filters.`object`.SurfaceFilterRender
-import com.pedro.encoder.utils.gl.TranslateTo
+import com.pedro.encoder.input.gl.render.filters.BaseFilterRender
+import com.pedro.encoder.utils.gl.GlUtil
 import com.pedro.library.view.GlInterface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import kotlin.math.abs
 
 /**
+ * Custom OpenGL PiP filter that composites a Camera2 SurfaceTexture directly onto the
+ * screen stream using SurfaceTexture.getTransformMatrix() so orientation, aspect ratio,
+ * and rounded borders render accurately across Android devices.
+ */
+internal class CameraPipFilterRender(
+    private val onSurfaceReady: (SurfaceTexture, Surface) -> Unit,
+) : BaseFilterRender() {
+
+    companion object {
+        private const val VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec4 aTextureCoord;
+            varying vec2 vTextureCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTextureCoord = aTextureCoord.xy;
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+
+            uniform sampler2D uSampler;
+            uniform samplerExternalOES uCamTex;
+            uniform mat4 uCamMatrix;
+            uniform vec4 uPipRect;
+            uniform vec2 uPipPixelSize;
+            uniform vec2 uCropScale;
+            uniform int uCamRotation;
+
+            varying vec2 vTextureCoord;
+
+            void main() {
+                vec4 bg = texture2D(uSampler, vTextureCoord);
+                float x = vTextureCoord.x;
+                float yFromTop = 1.0 - vTextureCoord.y;
+
+                float u = (x - uPipRect.x) / uPipRect.z;
+                float vFromTop = (yFromTop - uPipRect.y) / uPipRect.w;
+
+                if (u < 0.0 || u > 1.0 || vFromTop < 0.0 || vFromTop > 1.0) {
+                    gl_FragColor = bg;
+                    return;
+                }
+
+                vec2 p = vec2(u, vFromTop) * uPipPixelSize;
+                vec2 halfSize = uPipPixelSize * 0.5;
+                float radius = min(halfSize.x, halfSize.y) * 0.14;
+                vec2 q = abs(p - halfSize) - (halfSize - vec2(radius));
+                float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+                if (dist > 0.0) {
+                    gl_FragColor = bg;
+                    return;
+                }
+
+                vec2 localUv = vec2(u, 1.0 - vFromTop);
+                localUv = (localUv - 0.5) * uCropScale + 0.5;
+
+                vec2 rotUv;
+                if (uCamRotation == 90) {
+                    rotUv = vec2(1.0 - localUv.y, localUv.x);
+                } else if (uCamRotation == 180) {
+                    rotUv = vec2(1.0 - localUv.x, 1.0 - localUv.y);
+                } else if (uCamRotation == 270) {
+                    rotUv = vec2(localUv.y, 1.0 - localUv.x);
+                } else {
+                    rotUv = localUv;
+                }
+
+                vec2 camUv = (uCamMatrix * vec4(rotUv, 0.0, 1.0)).xy;
+                vec4 camColor = texture2D(uCamTex, camUv);
+
+                if (dist > -2.5) {
+                    gl_FragColor = mix(camColor, vec4(1.0, 1.0, 1.0, 1.0), 0.7);
+                } else {
+                    gl_FragColor = camColor;
+                }
+            }
+        """
+
+        private val QUAD_DATA = floatArrayOf(
+            -1f, -1f, 0f, 0f, 0f,
+             1f, -1f, 0f, 1f, 0f,
+            -1f,  1f, 0f, 0f, 1f,
+             1f,  1f, 0f, 1f, 1f,
+        )
+    }
+
+    private val quadBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(QUAD_DATA.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(QUAD_DATA)
+            position(0)
+        }
+
+    private val camTexId = intArrayOf(-1)
+    private val camMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+
+    private var program = -1
+    private var aPositionHandle = -1
+    private var aTextureHandle = -1
+    private var uSamplerHandle = -1
+    private var uCamTexHandle = -1
+    private var uCamMatrixHandle = -1
+    private var uPipRectHandle = -1
+    private var uPipPixelSizeHandle = -1
+    private var uCropScaleHandle = -1
+    private var uCamRotationHandle = -1
+
+    private var surfaceTexture: SurfaceTexture? = null
+    private var surface: Surface? = null
+
+    @Volatile private var frameReady = false
+    @Volatile private var pipLeft = 0.69f
+    @Volatile private var pipTop = 0.74f
+    @Volatile private var pipWidth = 0.28f
+    @Volatile private var pipHeight = 0.22f
+    @Volatile private var camRotationDegrees = 270
+    @Volatile private var camPreviewWidth = 640
+    @Volatile private var camPreviewHeight = 480
+
+    fun updateRect(left: Float, top: Float, width: Float, height: Float) {
+        pipWidth = width.coerceIn(0.12f, 0.75f)
+        pipHeight = height.coerceIn(0.12f, 0.75f)
+        pipLeft = left.coerceIn(0.01f, (0.99f - pipWidth).coerceAtLeast(0.01f))
+        pipTop = top.coerceIn(0.01f, (0.99f - pipHeight).coerceAtLeast(0.01f))
+    }
+
+    fun updateCameraConfig(rotationDegrees: Int, previewWidth: Int, previewHeight: Int) {
+        camRotationDegrees = ((rotationDegrees % 360) + 360) % 360
+        camPreviewWidth = previewWidth.coerceAtLeast(1)
+        camPreviewHeight = previewHeight.coerceAtLeast(1)
+    }
+
+    override fun initGlFilter(context: Context?) {
+        program = GlUtil.createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        aPositionHandle = GLES20.glGetAttribLocation(program, "aPosition")
+        aTextureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
+        uSamplerHandle = GLES20.glGetUniformLocation(program, "uSampler")
+        uCamTexHandle = GLES20.glGetUniformLocation(program, "uCamTex")
+        uCamMatrixHandle = GLES20.glGetUniformLocation(program, "uCamMatrix")
+        uPipRectHandle = GLES20.glGetUniformLocation(program, "uPipRect")
+        uPipPixelSizeHandle = GLES20.glGetUniformLocation(program, "uPipPixelSize")
+        uCropScaleHandle = GLES20.glGetUniformLocation(program, "uCropScale")
+        uCamRotationHandle = GLES20.glGetUniformLocation(program, "uCamRotation")
+
+        GlUtil.createExternalTextures(1, camTexId, 0)
+        val st = SurfaceTexture(camTexId[0]).apply {
+            setDefaultBufferSize(camPreviewWidth, camPreviewHeight)
+            setOnFrameAvailableListener { frameReady = true }
+        }
+        val surf = Surface(st)
+        surfaceTexture = st
+        surface = surf
+
+        Handler(Looper.getMainLooper()).post {
+            onSurfaceReady(st, surf)
+        }
+    }
+
+    override fun drawFilter() {
+        surfaceTexture?.let { st ->
+            runCatching {
+                st.updateTexImage()
+                st.getTransformMatrix(camMatrix)
+            }
+        }
+
+        GLES20.glUseProgram(program)
+
+        quadBuffer.position(0)
+        GLES20.glVertexAttribPointer(aPositionHandle, 3, GLES20.GL_FLOAT, false, 20, quadBuffer)
+        GLES20.glEnableVertexAttribArray(aPositionHandle)
+
+        quadBuffer.position(3)
+        GLES20.glVertexAttribPointer(aTextureHandle, 2, GLES20.GL_FLOAT, false, 20, quadBuffer)
+        GLES20.glEnableVertexAttribArray(aTextureHandle)
+
+        GLES20.glUniform1i(uSamplerHandle, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, previousTexId)
+
+        GLES20.glUniform1i(uCamTexHandle, 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, camTexId[0])
+
+        GLES20.glUniformMatrix4fv(uCamMatrixHandle, 1, false, camMatrix, 0)
+
+        if (!frameReady) {
+            GLES20.glUniform4f(uPipRectHandle, 2f, 2f, 0.1f, 0.1f)
+            GLES20.glUniform2f(uPipPixelSizeHandle, 100f, 100f)
+            GLES20.glUniform2f(uCropScaleHandle, 1f, 1f)
+            GLES20.glUniform1i(uCamRotationHandle, 0)
+            return
+        }
+
+        val halAlreadyRotated = abs(camMatrix[1]) > 0.5f || abs(camMatrix[4]) > 0.5f
+        val effectiveRotation = if (halAlreadyRotated) 0 else camRotationDegrees
+
+        val canvasW = getWidth().coerceAtLeast(1).toFloat()
+        val canvasH = getHeight().coerceAtLeast(1).toFloat()
+        val boxW = (pipWidth * canvasW).coerceAtLeast(1f)
+        val boxH = (pipHeight * canvasH).coerceAtLeast(1f)
+
+        val rotated90 = effectiveRotation == 90 || effectiveRotation == 270
+        val camW = (if (rotated90) camPreviewHeight else camPreviewWidth).toFloat()
+        val camH = (if (rotated90) camPreviewWidth else camPreviewHeight).toFloat()
+        val camAspect = camW / camH
+        val boxAspect = boxW / boxH
+
+        val scaleU: Float
+        val scaleV: Float
+        if (camAspect > boxAspect) {
+            scaleU = boxAspect / camAspect
+            scaleV = 1f
+        } else {
+            scaleU = 1f
+            scaleV = camAspect / boxAspect
+        }
+
+        GLES20.glUniform4f(uPipRectHandle, pipLeft, pipTop, pipWidth, pipHeight)
+        GLES20.glUniform2f(uPipPixelSizeHandle, boxW, boxH)
+        GLES20.glUniform2f(uCropScaleHandle, scaleU, scaleV)
+        GLES20.glUniform1i(uCamRotationHandle, effectiveRotation)
+    }
+
+    override fun disableResources() {
+        GLES20.glDisableVertexAttribArray(aPositionHandle)
+        GLES20.glDisableVertexAttribArray(aTextureHandle)
+    }
+
+    override fun release() {
+        if (program != -1) {
+            GLES20.glDeleteProgram(program)
+            program = -1
+        }
+        if (camTexId[0] != -1) {
+            GLES20.glDeleteTextures(1, camTexId, 0)
+            camTexId[0] = -1
+        }
+        runCatching { surface?.release() }
+        surface = null
+        runCatching { surfaceTexture?.release() }
+        surfaceTexture = null
+        frameReady = false
+    }
+}
+
+/**
  * Lightweight Camera2 Picture-in-Picture overlay drawn onto RootEncoder's OpenGL pipeline
- * via [SurfaceFilterRender], so Screen + Front Camera run inside a single video encoder.
+ * via [CameraPipFilterRender], so Screen + Front Camera run inside a single video encoder.
  */
 internal class CameraPipOverlay(
     private val context: Context,
@@ -42,11 +301,12 @@ internal class CameraPipOverlay(
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var handlerThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
-    private var surfaceFilter: SurfaceFilterRender? = null
+    private var pipFilter: CameraPipFilterRender? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var sensorOrientation = 270
     private var isFrontCamera = true
+    private var previewSize = Size(TARGET_WIDTH, TARGET_HEIGHT)
 
     @Volatile
     private var released = false
@@ -70,22 +330,20 @@ internal class CameraPipOverlay(
             isFrontCamera = characteristics.get(CameraCharacteristics.LENS_FACING) ==
                 CameraCharacteristics.LENS_FACING_FRONT
 
-            val previewSize = choosePreviewSize(characteristics)
-            val thread = HandlerThread("OghPipCamera").apply { start() }
+            previewSize = choosePreviewSize(characteristics)
+            val thread = HandlerThread("StreamProPipCam").apply { start() }
             handlerThread = thread
             cameraHandler = Handler(thread.looper)
 
-            lateinit var filter: SurfaceFilterRender
-            filter = SurfaceFilterRender { surfaceTexture ->
-                if (released) return@SurfaceFilterRender
+            val filter = CameraPipFilterRender { surfaceTexture, targetSurface ->
+                if (released) return@CameraPipFilterRender
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-                val targetSurface = filter.surface ?: return@SurfaceFilterRender
                 openCamera(cameraId, targetSurface)
             }.apply {
                 applyLayout(this)
             }
 
-            surfaceFilter = filter
+            pipFilter = filter
             glInterface.addFilter(filter)
             true
         }.getOrElse { error ->
@@ -95,10 +353,15 @@ internal class CameraPipOverlay(
         }
     }
 
-    fun updateOrientation() {
-        val filter = surfaceFilter ?: return
+    fun updateRect(left: Float, top: Float, width: Float, height: Float) {
         if (released) return
-        runCatching { applyLayout(filter) }
+        pipFilter?.updateRect(left, top, width, height)
+    }
+
+    fun updateOrientation() {
+        val filter = pipFilter ?: return
+        if (released) return
+        runCatching { applyRotation(filter) }
     }
 
     fun stop() {
@@ -112,31 +375,34 @@ internal class CameraPipOverlay(
         runCatching { cameraDevice?.close() }
         cameraDevice = null
 
-        surfaceFilter?.let { filter ->
+        pipFilter?.let { filter ->
             runCatching { glInterface.removeFilter(filter) }
         }
-        surfaceFilter = null
+        pipFilter = null
 
         handlerThread?.quitSafely()
         handlerThread = null
         cameraHandler = null
     }
 
-    private fun applyLayout(filter: SurfaceFilterRender) {
+    private fun applyLayout(filter: CameraPipFilterRender) {
         val isPortraitStream = streamHeight >= streamWidth
         if (isPortraitStream) {
-            filter.setScale(28f, 21f)
+            filter.updateRect(left = 0.69f, top = 0.74f, width = 0.28f, height = 0.21f)
         } else {
-            filter.setScale(24f, 32f)
+            filter.updateRect(left = 0.77f, top = 0.68f, width = 0.20f, height = 0.27f)
         }
-        filter.setPosition(TranslateTo.BOTTOM_RIGHT)
+        applyRotation(filter)
+    }
+
+    private fun applyRotation(filter: CameraPipFilterRender) {
         val displayDegrees = currentDisplayRotationDegrees()
-        val rotation = if (isFrontCamera) {
+        val cwRotation = if (isFrontCamera) {
             (sensorOrientation + displayDegrees) % 360
         } else {
             (sensorOrientation - displayDegrees + 360) % 360
         }
-        filter.setRotation(rotation)
+        filter.updateCameraConfig(cwRotation, previewSize.width, previewSize.height)
     }
 
     private fun selectCameraId(): String? = runCatching {

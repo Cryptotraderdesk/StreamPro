@@ -66,6 +66,7 @@ import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.VideoSettings
+import com.ogh.shared.domain.StreamAspect
 import com.ogh.shared.domain.VideoSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -475,6 +476,15 @@ class MainActivity : ComponentActivity() {
                                 onSelectScreen = { onVideoSourceRequested(VideoSource.SCREEN) },
                                 onSelectScreenWithCamera = { onVideoSourceRequested(VideoSource.SCREEN_WITH_CAMERA) },
                                 onSelectCamera = ::onCameraControlRequested,
+                                onToggleAspect = {
+                                    val current = viewModel.videoSettings.value
+                                    val next = if (current.aspect == StreamAspect.PORTRAIT_9_16) {
+                                        StreamAspect.LANDSCAPE_16_9
+                                    } else {
+                                        StreamAspect.PORTRAIT_9_16
+                                    }
+                                    viewModel.updateVideoSettings(current.copy(aspect = next))
+                                },
                                 onToggleMicrophone = ::onMicrophoneToggleRequested,
                                 onToggleSystemAudio = ::onSystemAudioToggleRequested,
                                 onStartStream = { onStartStreamRequested() },

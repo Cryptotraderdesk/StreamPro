@@ -54,6 +54,7 @@ import com.ogh.shared.domain.PrivacyStatus
 import com.ogh.shared.domain.Resolution
 import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.StreamAspect
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.ui.theme.OghColors
 
@@ -138,6 +139,10 @@ fun SettingsScreen(
             )
 
             SettingsSection(title = "Video") {
+                AspectSetting(
+                    current = videoSettings.aspect,
+                    onChanged = { onVideoSettingsChanged(videoSettings.copy(aspect = it)) },
+                )
                 ResolutionSetting(
                     current = videoSettings.resolution,
                     onChanged = { onVideoSettingsChanged(videoSettings.copy(resolution = it)) },
@@ -524,5 +529,33 @@ private fun ToggleSetting(
                 uncheckedTrackColor = OghColors.Outline,
             ),
         )
+    }
+}
+
+@Composable
+private fun AspectSetting(
+    current: StreamAspect,
+    onChanged: (StreamAspect) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Stream Format", style = MaterialTheme.typography.bodyMedium)
+        Text(
+            text = "9:16 for vertical YouTube/Shorts, 16:9 for landscape",
+            style = MaterialTheme.typography.bodySmall,
+            color = OghColors.OnSurfaceMuted,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StreamAspect.entries.forEach { aspect ->
+                FilterChip(
+                    selected = current == aspect,
+                    onClick = { onChanged(aspect) },
+                    label = {
+                        Text(
+                            if (aspect == StreamAspect.PORTRAIT_9_16) "9:16 Vertical" else "16:9 Landscape",
+                        )
+                    },
+                )
+            }
+        }
     }
 }
