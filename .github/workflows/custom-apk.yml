@@ -1,4 +1,4 @@
-name: Build Custom Ogh APK
+name: Build StreamPro APK
 
 on:
   push:
@@ -40,6 +40,6 @@ jobs:
       - name: Upload Custom APK
         uses: actions/upload-artifact@v7
         with:
-          name: ogh-custom-pip-apk
+          name: streampro-apk
           path: androidApp/build/outputs/apk/debug/*.apk
           if-no-files-found: error
