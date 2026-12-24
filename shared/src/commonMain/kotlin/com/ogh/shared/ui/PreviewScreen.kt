@@ -805,7 +805,7 @@ private fun GoLiveButton(
 /** Platform-neutral single-stroke Ogh mark used by every Compose target. */
 @Composable
 fun OghMark(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.semantics { contentDescription = "Ogh" }) {
+    Canvas(modifier = modifier.semantics { contentDescription = "StreamPro" }) {
         val scaleX = size.width / 54f
         val scaleY = size.height / 60f
         val path = Path().apply {

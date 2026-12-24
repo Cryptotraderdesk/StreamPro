@@ -46,7 +46,7 @@ class YouTubeApiClient(
         accessToken: String,
         metadata: StreamMetadata,
     ): YouTubeBroadcastResult {
-        val title = metadata.title.ifBlank { "Ogh Live" }
+        val title = metadata.title.ifBlank { "StreamPro Live" }
 
         // 1. Create broadcast
         val broadcastBody = JSONObject().apply {
@@ -199,7 +199,7 @@ private const val RECONNECT_YOUTUBE_MESSAGE =
 private const val LIVE_RESTRICTED_MESSAGE =
     "This YouTube channel can't stream live. Check YouTube Studio for live streaming restrictions."
 private const val QUOTA_MESSAGE =
-    "Ogh's daily YouTube API limit has been reached. Try again after it resets at midnight Pacific Time."
+    "StreamPro's daily YouTube API limit has been reached. Try again after it resets at midnight Pacific Time."
 private const val RATE_LIMIT_MESSAGE =
     "YouTube is receiving too many requests. Wait a minute and try again."
 
@@ -210,13 +210,13 @@ private val YOUTUBE_REASON_MESSAGES = mapOf(
     "livePermissionBlocked" to LIVE_RESTRICTED_MESSAGE,
     "insufficientLivePermissions" to LIVE_RESTRICTED_MESSAGE,
     "insufficientPermissions" to
-        "Ogh doesn't have permission to manage this YouTube channel. Disconnect and reconnect YouTube.",
+        "StreamPro doesn't have permission to manage this YouTube channel. Disconnect and reconnect YouTube.",
     "authError" to RECONNECT_YOUTUBE_MESSAGE,
     "quotaExceeded" to QUOTA_MESSAGE,
     "dailyLimitExceeded" to QUOTA_MESSAGE,
     "rateLimitExceeded" to RATE_LIMIT_MESSAGE,
     "userRateLimitExceeded" to RATE_LIMIT_MESSAGE,
-    "accessNotConfigured" to "YouTube API access isn't enabled for this build of Ogh.",
+    "accessNotConfigured" to "YouTube API access isn't enabled for this build of StreamPro.",
 )
 
 data class YouTubeBroadcastResult(

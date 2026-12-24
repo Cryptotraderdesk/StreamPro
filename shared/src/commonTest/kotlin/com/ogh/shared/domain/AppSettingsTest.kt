@@ -42,7 +42,7 @@ class AppSettingsTest {
     @Test
     fun appSettings_containsSafeDefaultStreamMetadata() {
         val metadata = AppSettings().streamMetadata
-        assertEquals("Ogh Live", metadata.title)
+        assertEquals("StreamPro Live", metadata.title)
         assertEquals(PrivacyStatus.PRIVATE, metadata.privacyStatus)
         assertEquals(LatencyMode.NORMAL, metadata.latencyMode)
     }

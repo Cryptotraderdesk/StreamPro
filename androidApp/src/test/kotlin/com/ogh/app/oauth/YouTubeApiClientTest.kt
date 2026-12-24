@@ -95,7 +95,7 @@ class YouTubeApiClientTest {
         }
 
         assertEquals(
-            "Ogh's daily YouTube API limit has been reached. Try again after it resets at midnight Pacific Time.",
+            "StreamPro's daily YouTube API limit has been reached. Try again after it resets at midnight Pacific Time.",
             error.message,
         )
         assertFalse(error.message.orEmpty().contains(PROVIDER_MESSAGE))

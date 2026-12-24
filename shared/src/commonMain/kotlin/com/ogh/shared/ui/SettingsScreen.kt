@@ -100,7 +100,7 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (hasDestinations) "Settings" else "Set up Ogh",
+                    text = if (hasDestinations) "Settings" else "Set up StreamPro",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -176,7 +176,7 @@ fun SettingsScreen(
                     Text("Pause image", style = MaterialTheme.typography.bodyMedium)
                     Text(
                         text = if (videoSettings.pauseImageUri == null) {
-                            "Ogh logo (default)"
+                            "StreamPro logo (default)"
                         } else {
                             "Custom local image"
                         },

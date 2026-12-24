@@ -72,7 +72,7 @@ fun AccountsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "Connect your streaming platforms to manage broadcasts directly from Ogh — no need to visit platform dashboards.",
+                text = "Connect your streaming platforms to manage broadcasts directly from StreamPro — no need to visit platform dashboards.",
                 style = MaterialTheme.typography.bodySmall,
                 color = OghColors.OnSurfaceMuted,
                 modifier = Modifier.padding(bottom = 8.dp),
