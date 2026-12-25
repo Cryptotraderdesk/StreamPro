@@ -168,6 +168,8 @@ internal class ScreenCleanCropFilterRender(
  * PiP (circle or rounded rect), Top-Bottom Split, and Side-by-Side (SBS) with zero black borders.
  */
 internal class CameraPipFilterRender(
+    private val fallbackStreamWidth: Int = 720,
+    private val fallbackStreamHeight: Int = 1280,
     private val onSurfaceReady: (SurfaceTexture, Surface) -> Unit,
 ) : BaseFilterRender() {
 
@@ -459,8 +461,10 @@ internal class CameraPipFilterRender(
         val halAlreadyRotated = abs(camMatrix[1]) > 0.5f || abs(camMatrix[4]) > 0.5f
         val effectiveRotation = if (halAlreadyRotated) 0 else camRotationDegrees
 
-        val canvasW = getWidth().coerceAtLeast(1).toFloat()
-        val canvasH = getHeight().coerceAtLeast(1).toFloat()
+        val canvasW = getWidth().takeIf { it > 0 }?.toFloat()
+            ?: fallbackStreamWidth.coerceAtLeast(1).toFloat()
+        val canvasH = getHeight().takeIf { it > 0 }?.toFloat()
+            ?: fallbackStreamHeight.coerceAtLeast(1).toFloat()
         val boxW: Float
         val boxH: Float
         when (currentLayout) {
@@ -478,11 +482,20 @@ internal class CameraPipFilterRender(
             }
         }
 
-        val rotated90 = effectiveRotation == 90 || effectiveRotation == 270
-        val camW = (if (rotated90) camPreviewHeight else camPreviewWidth).toFloat()
-        val camH = (if (rotated90) camPreviewWidth else camPreviewHeight).toFloat()
-        val camAspect = camW / camH
-        val boxAspect = boxW / boxH
+        val camW: Float
+        val camH: Float
+        if (halAlreadyRotated) {
+            camW = camPreviewHeight.toFloat() * abs(camMatrix[1]).coerceIn(0.1f, 1f)
+            camH = camPreviewWidth.toFloat() * abs(camMatrix[4]).coerceIn(0.1f, 1f)
+        } else if (effectiveRotation == 90 || effectiveRotation == 270) {
+            camW = camPreviewHeight.toFloat() * abs(camMatrix[5]).coerceIn(0.1f, 1f)
+            camH = camPreviewWidth.toFloat() * abs(camMatrix[0]).coerceIn(0.1f, 1f)
+        } else {
+            camW = camPreviewWidth.toFloat() * abs(camMatrix[0]).coerceIn(0.1f, 1f)
+            camH = camPreviewHeight.toFloat() * abs(camMatrix[5]).coerceIn(0.1f, 1f)
+        }
+        val camAspect = (camW / camH.coerceAtLeast(1f)).coerceAtLeast(0.01f)
+        val boxAspect = (boxW / boxH.coerceAtLeast(1f)).coerceAtLeast(0.01f)
 
         val scaleU: Float
         val scaleV: Float
@@ -583,6 +596,9 @@ internal class CameraPipOverlay(
     private var overlayParams: WindowManager.LayoutParams? = null
     private var localPreviewSurface: Surface? = null
     private var activeGlSurface: Surface? = null
+    private val localCamMatrix = FloatArray(16)
+    @Volatile
+    private var localTransformSynced = false
     private var controlsVisible = false
 
     @Volatile
@@ -625,7 +641,10 @@ internal class CameraPipOverlay(
 
             attachLocalFloatingPreview()
 
-            val filter = CameraPipFilterRender { surfaceTexture, targetSurface ->
+            val filter = CameraPipFilterRender(
+                fallbackStreamWidth = streamWidth,
+                fallbackStreamHeight = streamHeight,
+            ) { surfaceTexture, targetSurface ->
                 if (released) return@CameraPipFilterRender
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
                 activeGlSurface = targetSurface
@@ -672,6 +691,7 @@ internal class CameraPipOverlay(
         if (released) return
         runCatching { applyRotation(filter) }
         mainHandler.post {
+            localTransformSynced = false
             applyLocalPreviewTransform()
             syncFilterPipRect(filter)
         }
@@ -692,6 +712,7 @@ internal class CameraPipOverlay(
             cameraDevice = null
 
             configureCameraCharacteristics(nextId)
+            localTransformSynced = false
             pipFilter?.let { applyRotation(it) }
             openCamera(nextId, glSurf)
         }
@@ -730,11 +751,15 @@ internal class CameraPipOverlay(
     }
 
     private fun computeStreamPipSize(): Pair<Float, Float> {
-        val wFrac = SIZE_FRACTIONS[sizeIndex]
         val streamAspect = streamWidth.coerceAtLeast(1).toFloat() / streamHeight.coerceAtLeast(1).toFloat()
         val boxAspect = if (isCircle) 1f else 0.78f
-        val hFrac = (wFrac * streamAspect / boxAspect).coerceIn(0.14f, 0.52f)
-        return wFrac to hFrac
+        var wFrac = SIZE_FRACTIONS[sizeIndex]
+        var hFrac = wFrac * streamAspect / boxAspect
+        if (hFrac > 0.72f) {
+            hFrac = 0.72f
+            wFrac = (hFrac * boxAspect / streamAspect).coerceIn(0.12f, 0.72f)
+        }
+        return wFrac to hFrac.coerceIn(0.08f, 0.72f)
     }
 
     private fun syncFilterPipRect(filter: CameraPipFilterRender) {
@@ -890,17 +915,39 @@ internal class CameraPipOverlay(
         return w to h
     }
 
-    private fun applyLocalPreviewTransform() {
+    private fun applyLocalPreviewTransform(texMatrix: FloatArray? = null) {
         val tv = textureViewRef ?: return
         val viewW = tv.width.toFloat()
         val viewH = tv.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return
-        val bufW = previewSize.height.toFloat().coerceAtLeast(1f)
-        val bufH = previewSize.width.toFloat().coerceAtLeast(1f)
+
+        val bufW: Float
+        val bufH: Float
+        if (texMatrix != null) {
+            val halSwapped = abs(texMatrix[1]) > 0.5f || abs(texMatrix[4]) > 0.5f
+            if (halSwapped) {
+                bufW = previewSize.height.toFloat() * abs(texMatrix[1]).coerceIn(0.1f, 1f)
+                bufH = previewSize.width.toFloat() * abs(texMatrix[4]).coerceIn(0.1f, 1f)
+            } else {
+                bufW = previewSize.width.toFloat() * abs(texMatrix[0]).coerceIn(0.1f, 1f)
+                bufH = previewSize.height.toFloat() * abs(texMatrix[5]).coerceIn(0.1f, 1f)
+            }
+        } else {
+            val displayDegrees = currentDisplayRotationDegrees()
+            val cwRot = if (isFrontCamera) {
+                (sensorOrientation + displayDegrees) % 360
+            } else {
+                (sensorOrientation - displayDegrees + 360) % 360
+            }
+            val swapped = cwRot == 90 || cwRot == 270
+            bufW = (if (swapped) previewSize.height else previewSize.width).toFloat()
+            bufH = (if (swapped) previewSize.width else previewSize.height).toFloat()
+        }
+
+        val viewAspect = viewW / viewH
+        val bufAspect = (bufW / bufH.coerceAtLeast(1f)).coerceAtLeast(0.01f)
         val scaleX: Float
         val scaleY: Float
-        val viewAspect = viewW / viewH
-        val bufAspect = bufW / bufH
         if (bufAspect > viewAspect) {
             scaleX = bufAspect / viewAspect
             scaleY = 1f
@@ -927,7 +974,10 @@ internal class CameraPipOverlay(
             setStroke(pad, Color.argb(200, 255, 255, 255))
         }
         frame.clipToOutline = true
-        frame.post { applyLocalPreviewTransform() }
+        frame.post {
+            localTransformSynced = false
+            applyLocalPreviewTransform()
+        }
         rootOverlay?.let { root ->
             overlayParams?.let { params ->
                 runCatching { windowManager.updateViewLayout(root, params) }
@@ -982,6 +1032,7 @@ internal class CameraPipOverlay(
                             st.setDefaultBufferSize(previewSize.width, previewSize.height)
                             localPreviewSurface?.release()
                             localPreviewSurface = Surface(st)
+                            localTransformSynced = false
                             applyLocalPreviewTransform()
                             val dev = cameraDevice
                             val glSurf = activeGlSurface
@@ -996,10 +1047,19 @@ internal class CameraPipOverlay(
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                            localTransformSynced = false
                             applyLocalPreviewTransform()
                         }
 
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                            if (!localTransformSynced) {
+                                localTransformSynced = true
+                                runCatching {
+                                    st.getTransformMatrix(localCamMatrix)
+                                    applyLocalPreviewTransform(localCamMatrix)
+                                }
+                            }
+                        }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                             localPreviewSurface?.release()
