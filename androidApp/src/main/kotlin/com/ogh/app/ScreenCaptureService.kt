@@ -119,7 +119,11 @@ class ScreenCaptureService : Service() {
     private var screenWakeLock: PowerManager.WakeLock? = null
     @Volatile
     var onExternalBothLayoutChanged: ((layout: com.ogh.shared.domain.BothLayout, splitRatio: Float) -> Unit)? = null
-    private var floatingFacecam: FloatingFacecamOverlay? = null
+    private var activeEndpoints: List<String> = emptyList()
+    private var retryCounts: IntArray = IntArray(0)
+    @Volatile
+    private var stoppingByUser: Boolean = false
+    private val rtmpRetryDelaysMs = longArrayOf(650L, 1200L, 1900L, 2800L)
     private var liveTimerOverlay: LiveTimerOverlay? = null
     private var streamStartEpochMs: Long = 0L
     private val mediaProjectionManager: MediaProjectionManager by lazy {
@@ -156,6 +160,18 @@ class ScreenCaptureService : Service() {
             projectionCallbackHandler.post { finishSessionIfCurrent(pipeline) }
         },
         onOutputStatus = statusRouter::report,
+        onOutputConnected = { _, index ->
+            if (index in retryCounts.indices) retryCounts[index] = 0
+            projectionCallbackHandler.post {
+                if (::multiStream.isInitialized && multiStream.isStreaming) {
+                    runCatching { multiStream.requestKeyframe() }
+                    updateNotification("Streaming in progress…")
+                }
+            }
+        },
+        onOutputRetry = { pipeline, index ->
+            scheduleFastOutputRetry(pipeline, index)
+        },
         log = { message, isError -> if (isError) Log.e(TAG, message) else Log.i(TAG, message) },
     )
 
@@ -698,6 +714,9 @@ class ScreenCaptureService : Service() {
         require(endpoints.size == destinationCount) {
             "Expected $destinationCount destinations, got ${endpoints.size}"
         }
+        stoppingByUser = false
+        activeEndpoints = endpoints.toList()
+        retryCounts = IntArray(endpoints.size)
         val startedIndices = mutableListOf<Int>()
         return runCatching {
             endpoints.forEachIndexed { index, endpoint ->
@@ -728,6 +747,9 @@ class ScreenCaptureService : Service() {
     /** Stops the active RTMP stream. */
     @Synchronized
     fun stopStream() {
+        stoppingByUser = true
+        activeEndpoints = emptyList()
+        retryCounts = IntArray(0)
         releaseScreenWakeLock()
         stopLiveTimerOverlay()
         streamStartEpochMs = 0L
@@ -974,6 +996,58 @@ class ScreenCaptureService : Service() {
      * replaced the pipeline, the session that owned it is gone and nothing is done.
      */
     @Synchronized
+    private fun scheduleFastOutputRetry(pipeline: OutputSessionTracker.Pipeline, index: Int): Boolean {
+        if (stoppingByUser) return false
+        if (index !in activeEndpoints.indices || index !in retryCounts.indices) return false
+        val attempt = retryCounts[index]
+        if (attempt >= rtmpRetryDelaysMs.size) return false
+        retryCounts[index] = attempt + 1
+        val delayMs = rtmpRetryDelaysMs[attempt]
+        val endpoint = activeEndpoints[index]
+        val displayAttempt = attempt + 1
+        Log.i(TAG, "Fast RTMP auto-retry $displayAttempt/${rtmpRetryDelaysMs.size} for output ${index + 1} in ${delayMs}ms")
+        projectionCallbackHandler.post {
+            if (!stoppingByUser && outputs.isCurrent(pipeline)) {
+                updateNotification("Reconnecting ($displayAttempt/${rtmpRetryDelaysMs.size})…")
+            }
+        }
+        projectionCallbackHandler.postDelayed(
+            { performFastOutputRetry(pipeline, index, endpoint) },
+            delayMs,
+        )
+        return true
+    }
+
+    @Synchronized
+    private fun performFastOutputRetry(
+        pipeline: OutputSessionTracker.Pipeline,
+        index: Int,
+        endpoint: String,
+    ) {
+        if (stoppingByUser || !outputs.isCurrent(pipeline) || !::multiStream.isInitialized) return
+        val restarted = runCatching {
+            runCatching { multiStream.stopStream(MultiType.RTMP, index) }
+            if (!multiStream.isStreaming) {
+                val videoOk = prepareVideoEncoder()
+                val audioOk = multiStream.prepareAudio(
+                    audioConfig.sampleRate,
+                    audioConfig.isStereo,
+                    audioConfig.bitrate,
+                )
+                check(videoOk && audioOk) { "Encoder re-prepare failed during auto-retry" }
+            }
+            multiStream.startStream(MultiType.RTMP, index, endpoint)
+            runCatching { multiStream.requestKeyframe() }
+            true
+        }.getOrElse { err ->
+            Log.e(TAG, "Fast RTMP auto-retry failed to launch", err)
+            false
+        }
+        if (!restarted) {
+            finishSessionIfCurrent(pipeline)
+        }
+    }
+
     private fun finishSessionIfCurrent(pipeline: OutputSessionTracker.Pipeline) {
         if (outputs.isCurrent(pipeline)) finishSession()
     }
@@ -1006,7 +1080,11 @@ class ScreenCaptureService : Service() {
     private fun prepareVideoEncoder(): Boolean = try {
         multiStream.getGlInterface().setAspectRatioMode(AspectRatioMode.Fill)
     
-        multiStream.getGlInterface().setForceRender(true, videoConfig.fps.coerceAtLeast(24))
+        if (selectedVideoSource.usesScreen) {
+            multiStream.getGlInterface().setForceRender(true, videoConfig.fps.coerceAtLeast(24))
+        } else {
+            multiStream.getGlInterface().setForceRender(false, 0)
+        }
         val rotation = if (selectedAspect.isPortrait) 90 else 0
         val prepared = multiStream.prepareVideo(
             videoConfig.width,
@@ -1038,7 +1116,6 @@ class ScreenCaptureService : Service() {
             val eff = effectiveAreaRect()
             screenCropFilter?.updateArea(eff[0], eff[1], eff[2], eff[3])
             if (selectedVideoSource.usesCameraPip) {
-                floatingFacecam?.updateOrientation()
                 cameraPipOverlay?.updateArea(eff[0], eff[1], eff[2], eff[3])
                 cameraPipOverlay?.updateOrientation()
             }
@@ -1224,8 +1301,6 @@ class ScreenCaptureService : Service() {
 
     private fun stopCameraPip() {
         stopScreenCleanCrop()
-        floatingFacecam?.stop()
-        floatingFacecam = null
         cameraPipOverlay?.stop()
         cameraPipOverlay = null
     }
@@ -1234,7 +1309,7 @@ class ScreenCaptureService : Service() {
     private fun handleNotificationToggleMinimize() {
         if (!::multiStream.isInitialized || !multiStream.isStreaming) return
         if (selectedVideoSource != VideoSource.SCREEN_WITH_CAMERA || videoPaused) return
-        floatingFacecam?.toggleMinimized()
+        cameraPipOverlay?.toggleLocalPreviewVisible()
     }
 
     @Synchronized
@@ -1309,8 +1384,8 @@ class ScreenCaptureService : Service() {
                     camLabel,
                     serviceActionIntent(ACTION_TOGGLE_PIP_CAMERA, REQUEST_CODE_TOGGLE_PIP),
                 )
-                if (selectedVideoSource == VideoSource.SCREEN_WITH_CAMERA && !videoPaused && floatingFacecam != null) {
-                    val minLabel = if (floatingFacecam?.isMinimized == true) "Show Cam" else "Min Cam"
+                if (selectedVideoSource == VideoSource.SCREEN_WITH_CAMERA && !videoPaused && cameraPipOverlay != null) {
+                    val minLabel = if (cameraPipOverlay?.isLocalPreviewHidden == true) "Show Cam" else "Min Cam"
                     builder.addAction(
                         0,
                         minLabel,

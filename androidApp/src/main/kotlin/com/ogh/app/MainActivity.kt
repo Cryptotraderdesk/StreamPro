@@ -189,6 +189,8 @@ class MainActivity : ComponentActivity() {
                 pendingLiveAudioSettings = null
                 viewModel.reportLiveAudioFailure("Screen capture permission denied")
             } else if (!isLiveSwitch && continuesGoLive(viewModel.streamState.value)) {
+                preResolvedEndpoints = null
+                endActiveYouTubeBroadcast()
                 viewModel.preparationFailed("Screen capture permission denied", isError = false)
             }
             Toast.makeText(this, "Screen capture permission denied", Toast.LENGTH_SHORT).show()
@@ -596,6 +598,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        areaSelectorOverlay?.dismiss()
+        areaSelectorOverlay = null
         super.onDestroy()
         if (::oauthManager.isInitialized) {
             oauthManager.dispose()

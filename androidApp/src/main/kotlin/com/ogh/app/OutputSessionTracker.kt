@@ -31,6 +31,8 @@ internal class OutputSessionTracker(
     private val session: () -> ConnectChecker?,
     private val onAllOutputsEnded: (Pipeline) -> Unit = {},
     private val onOutputStatus: (Pipeline, index: Int, DestinationConnectionStatus) -> Unit = { _, _, _ -> },
+    private val onOutputConnected: (Pipeline, index: Int) -> Unit = { _, _ -> },
+    private val onOutputRetry: ((Pipeline, index: Int) -> Boolean)? = null,
     private val log: (message: String, isError: Boolean) -> Unit = { _, _ -> },
 ) {
     private val lock = Any()
@@ -118,6 +120,7 @@ internal class OutputSessionTracker(
             val wasAnyConnected = connected.any { it }
             connected[index] = true
             terminal[index] = false
+            onOutputConnected(this, index)
             log("Destination ${index + 1} connected", false)
             if (!wasAnyConnected) session()?.onConnectionSuccess()
         }
@@ -125,6 +128,13 @@ internal class OutputSessionTracker(
         // RootEncoder errors may contain a complete RTMP URL and stream key, so the
         // reason is never logged or forwarded.
         override fun onConnectionFailed(reason: String) = whileCurrent {
+            if (onOutputRetry?.invoke(this, index) == true) {
+                connected[index] = false
+                terminal[index] = false
+                onOutputStatus(this, index, DestinationConnectionStatus.CONNECTING)
+                log("Destination ${index + 1} auto-retrying", false)
+                return@whileCurrent
+            }
             onOutputStatus(this, index, DestinationConnectionStatus.FAILED)
             endOutput("Destination ${index + 1} failed", isError = true) {
                 onConnectionFailed(ALL_OUTPUTS_FAILED)
@@ -136,6 +146,13 @@ internal class OutputSessionTracker(
         }
 
         override fun onDisconnect() = whileCurrent {
+            if (connected[index] && onOutputRetry?.invoke(this, index) == true) {
+                connected[index] = false
+                terminal[index] = false
+                onOutputStatus(this, index, DestinationConnectionStatus.CONNECTING)
+                log("Destination ${index + 1} reconnecting", false)
+                return@whileCurrent
+            }
             onOutputStatus(this, index, DestinationConnectionStatus.DISCONNECTED)
             endOutput("Destination ${index + 1} disconnected", isError = false) {
                 onDisconnect()

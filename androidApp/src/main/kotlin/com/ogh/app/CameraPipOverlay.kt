@@ -544,8 +544,8 @@ internal class CameraPipOverlay(
 ) {
     companion object {
         private const val TAG = "CameraPipOverlay"
-        private const val TARGET_WIDTH = 1280
-        private const val TARGET_HEIGHT = 720
+        private const val TARGET_WIDTH = 640
+        private const val TARGET_HEIGHT = 480
         private const val CONTROLS_HIDE_MS = 4500L
         private val SIZE_FRACTIONS = floatArrayOf(0.22f, 0.30f, 0.38f, 0.48f)
         private val SPLIT_PRESETS = floatArrayOf(0.56f, 0.50f, 0.65f, 0.42f)
@@ -586,7 +586,19 @@ internal class CameraPipOverlay(
     private var controlsVisible = false
 
     @Volatile
+    var isLocalPreviewHidden: Boolean = false
+        private set
+
+    @Volatile
     private var released = false
+
+    fun toggleLocalPreviewVisible() {
+        if (released) return
+        isLocalPreviewHidden = !isLocalPreviewHidden
+        mainHandler.post {
+            rootOverlay?.visibility = if (isLocalPreviewHidden) View.GONE else View.VISIBLE
+        }
+    }
 
     private val hideControlsRunnable = Runnable {
         if (!released) setControlsVisible(false)
@@ -758,7 +770,7 @@ internal class CameraPipOverlay(
     private fun choosePreviewSize(characteristics: CameraCharacteristics): Size {
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val sizes = map?.getOutputSizes(SurfaceTexture::class.java)
-            ?.filter { it.width >= 640 && it.height >= 480 }
+            ?.filter { it.width >= 320 && it.height >= 240 }
             .orEmpty()
         if (sizes.isEmpty()) return Size(640, 480)
         return sizes.minByOrNull { size ->
@@ -1098,8 +1110,13 @@ internal class CameraPipOverlay(
                     PixelFormat.TRANSLUCENT,
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
-                    x = (pipLeftNorm * sw).roundToInt().coerceIn(0, (sw - boxW).coerceAtLeast(0))
-                    y = (pipTopNorm * sh).roundToInt().coerceIn(0, (sh - boxH).coerceAtLeast(0))
+                    val (wFracInit, hFracInit) = computeStreamPipSize()
+                    val maxXInit = (sw - boxW).coerceAtLeast(0)
+                    val maxYInit = (sh - boxH).coerceAtLeast(0)
+                    val normX = if (wFracInit < 0.99f) (pipLeftNorm / (1f - wFracInit)).coerceIn(0f, 1f) else 0f
+                    val normY = if (hFracInit < 0.99f) (pipTopNorm / (1f - hFracInit)).coerceIn(0f, 1f) else 0f
+                    x = (normX * maxXInit).roundToInt().coerceIn(0, maxXInit)
+                    y = (normY * maxYInit).roundToInt().coerceIn(0, maxYInit)
                 }
                 overlayParams = params
 
