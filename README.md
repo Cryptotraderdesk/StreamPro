@@ -4,8 +4,8 @@ Lightweight, open-source Android live streaming app built with Kotlin, Compose M
 
 ## Download APK (1-Click Install)
 
-- **Latest APK (`v11.0`):** [Download StreamPro-v11.apk](https://github.com/Cryptotraderdesk/StreamPro/releases/latest/download/StreamPro-v11.apk)
-- **All Releases:** [GitHub Releases](https://github.com/Cryptotraderdesk/StreamPro/releases)
+- **Latest APK (`v11.0`):** [Download StreamPro-v11.apk](https://github.com/MrIrate/StreamPro/releases/latest/download/StreamPro-v11.apk)
+- **All Releases:** [GitHub Releases](https://github.com/MrIrate/StreamPro/releases)
 
 ## Key Features
 
